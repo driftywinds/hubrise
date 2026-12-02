@@ -1,4 +1,4 @@
-from flask import Flask, render_template, request, jsonify, session, redirect, url_for
+from flask import Flask, render_template, request, jsonify, session, redirect, url_for, send_from_directory
 from flask_sqlalchemy import SQLAlchemy
 from werkzeug.security import generate_password_hash, check_password_hash
 from datetime import datetime, timezone
@@ -11,7 +11,17 @@ import os
 import urllib.parse
 from functools import wraps
 
-app = Flask(__name__)
+# The Svelte UI is built into static files (see frontend/). In Docker they live in
+# /app/frontend_dist; for local dev run `npm run build` in frontend/ to create frontend/dist.
+_here = os.path.dirname(os.path.abspath(__file__))
+UI_DIR = next(
+    (d for d in (os.path.join(_here, 'frontend_dist'), os.path.join(_here, 'frontend', 'dist'))
+     if os.path.isfile(os.path.join(d, 'index.html'))),
+    None,
+)
+
+# static_url_path='' serves /assets/* and /favicon.svg straight from the build output.
+app = Flask(__name__, static_folder=UI_DIR, static_url_path='')
 app.config['SECRET_KEY'] = secrets.token_hex(32)
 
 # Configuration
@@ -783,6 +793,9 @@ def admin_required(f):
 # Routes
 @app.route('/')
 def index():
+    if UI_DIR:
+        return send_from_directory(UI_DIR, 'index.html')
+    # Fallback: UI not built yet, serve the legacy single-file page.
     return render_template('index.html')
 
 @app.route('/api/register', methods=['POST'])

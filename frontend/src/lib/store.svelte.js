@@ -1,0 +1,77 @@
+import { api, setUnauthorizedHandler } from './api.js';
+
+/* ── Session ── */
+export const session = $state({
+  ready: false,
+  user: null,            // { username, is_admin, telegram_bot_configured }
+  registrationsOpen: true
+});
+
+export async function boot() {
+  try {
+    const r = await fetch('/api/config/registrations-enabled');
+    session.registrationsOpen = (await r.json()).enabled;
+  } catch { /* keep default */ }
+  try { session.user = await api.get('/api/user'); } catch { session.user = null; }
+  session.ready = true;
+}
+
+export async function signIn(username, password) {
+  await api.post('/api/login', { username, password });
+  session.user = await api.get('/api/user');
+}
+export async function signOut() {
+  try { await api.post('/api/logout'); } catch { /* ignore */ }
+  session.user = null;
+}
+setUnauthorizedHandler(() => { session.user = null; });
+
+/* ── Preferences ── */
+const read = (k, d) => { try { return localStorage.getItem(k) ?? d; } catch { return d; } };
+const write = (k, v) => { try { localStorage.setItem(k, v); } catch { /* ignore */ } };
+
+export const prefs = $state({
+  theme: read('hubrise-theme', 'system'),      // light | dark | system
+  hour24: read('use24HourTime', 'false') === 'true'
+});
+
+const mq = typeof matchMedia === 'function' ? matchMedia('(prefers-color-scheme: dark)') : null;
+export function applyTheme() {
+  const dark = prefs.theme === 'dark' || (prefs.theme === 'system' && mq?.matches);
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+}
+mq?.addEventListener?.('change', applyTheme);
+
+export function setTheme(t) { prefs.theme = t; write('hubrise-theme', t); applyTheme(); }
+export function cycleTheme() { setTheme({ light: 'dark', dark: 'system', system: 'light' }[prefs.theme]); }
+export function setHour24(v) { prefs.hour24 = v; write('use24HourTime', String(v)); }
+
+/* ── Toasts ── */
+export const toasts = $state([]);
+let toastId = 0;
+export function toast(message, kind = 'info', ms = 4500) {
+  const id = ++toastId;
+  toasts.push({ id, message, kind });
+  setTimeout(() => dismissToast(id), ms);
+}
+export function dismissToast(id) {
+  const i = toasts.findIndex((t) => t.id === id);
+  if (i >= 0) toasts.splice(i, 1);
+}
+
+/* ── Dialog (replaces confirm()/prompt()) ── */
+export const dialog = $state({ open: false, title: '', message: '', confirmLabel: 'Confirm', danger: false, input: null, value: '', _resolve: null });
+
+export function ask({ title, message = '', confirmLabel = 'Confirm', danger = false, input = null }) {
+  return new Promise((resolve) => {
+    Object.assign(dialog, { open: true, title, message, confirmLabel, danger, input, value: '', _resolve: resolve });
+  });
+}
+export function answer(ok) {
+  const r = dialog._resolve;
+  const value = dialog.value;
+  const hadInput = dialog.input;
+  dialog.open = false;
+  dialog._resolve = null;
+  r?.(ok ? (hadInput ? value : true) : (hadInput ? null : false));
+}

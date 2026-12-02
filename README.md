@@ -31,3 +31,17 @@ source .venv/bin/activate
 pip install --no-cache-dir -r requirements.txt
 ```  
 - then run ```python3 app.py```
+
+
+### Working on the UI: -
+The interface is a [Svelte 5](https://svelte.dev) app in `frontend/` (built with Vite). The Flask API is unchanged; the Docker image builds the UI in a first stage and serves the result.
+```
+# terminal 1 - API
+python3 app.py
+
+# terminal 2 - UI with hot reload on http://localhost:5173 (proxies /api to :5000)
+cd frontend
+npm install
+npm run dev
+```
+To let Flask serve your local build instead, run `npm run build` in `frontend/` and restart `app.py`. If no build exists, Flask falls back to the old `templates/index.html`.
