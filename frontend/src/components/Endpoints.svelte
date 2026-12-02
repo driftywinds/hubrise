@@ -120,6 +120,7 @@
 </section>
 
 <style>
+  section { max-width: 900px; }
   .title { font-size: 26px; font-weight: 600; letter-spacing: -.03em; line-height: 1.15; }
   .lede { color: var(--text-2); margin: 6px 0 24px; }
   .form { padding: 20px; display: grid; gap: 16px; max-width: 560px; }

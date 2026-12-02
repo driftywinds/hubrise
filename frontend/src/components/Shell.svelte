@@ -55,7 +55,7 @@
       {:else if view === 'notify'}<Endpoints />
       {:else if view === 'admin'}<Admin />
       {:else}
-        <section>
+        <section class="acct">
           <h1 class="title">Account</h1>
           <p class="lede">Signed in as <strong>{session.user?.username}</strong>. These preferences are saved in this browser.</p>
 
@@ -110,10 +110,11 @@
   .name strong { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .name small { color: var(--text-3); font-size: 11.5px; }
 
-  main { min-width: 0; padding: 40px 32px 64px; }
-  .col { max-width: 860px; margin: 0 auto; }
+  main { min-width: 0; padding: 40px clamp(24px, 3vw, 48px) 64px; }
+  .col { width: 100%; }
 
   /* Account */
+  .acct { max-width: 720px; }
   .title { font-size: 26px; font-weight: 600; letter-spacing: -.03em; line-height: 1.15; }
   .lede { color: var(--text-2); margin: 6px 0 24px; }
   .group { display: grid; }

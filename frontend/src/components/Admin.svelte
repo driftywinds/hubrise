@@ -164,6 +164,7 @@
 </section>
 
 <style>
+  section { max-width: 960px; }
   .title { font-size: 26px; font-weight: 600; letter-spacing: -.03em; line-height: 1.15; }
   .lede { color: var(--text-2); margin: 6px 0 24px; }
   .stack { display: grid; gap: 16px; }

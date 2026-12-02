@@ -120,6 +120,9 @@
   {:else if !shown.length}
     <div class="empty small"><p>No repositories match “{q}”.</p><button class="btn sm" onclick={() => { q = ''; only = 'all'; }}>Clear filters</button></div>
   {:else}
+    <div class="colhead repo-cols" aria-hidden="true">
+      <span>Repository</span><span>Latest version</span><span>Checked</span><span></span>
+    </div>
     <ul class="list">
       {#each shown as r (r.id)}<RepoRow repo={r} ondelete={remove} onchange={patch} />{/each}
     </ul>
@@ -148,7 +151,8 @@
   .chip:hover { background: var(--hover); }
   .chip.on { background: var(--ink); color: var(--on-ink); border-color: var(--ink); }
 
-  .list { margin: 8px 0 0; padding: 0; border-top: 1px solid var(--line); }
+  .colhead { padding: 10px 4px; margin-top: 8px; font-size: 12.5px; font-weight: 500; color: var(--text-3); border-bottom: 1px solid var(--line-strong); }
+  .list { margin: 0; padding: 0; }
   .sk { list-style: none; display: grid; grid-template-columns: 110px 1fr; gap: 18px; padding: 22px 4px; border-bottom: 1px solid var(--line); }
   .sk span, .sk i { display: block; height: 22px; border-radius: 5px; background: var(--sunken); animation: pulse 1.4s ease-in-out infinite; }
   .sk i { width: 55%; }
@@ -160,6 +164,7 @@
   .empty p { color: var(--text-2); max-width: 44ch; font-size: 14px; }
   .empty.small { padding: 32px 24px; }
 
+  @media (max-width: 1100px) { .colhead { display: none; } }
   @media (max-width: 760px) {
     .add { flex-wrap: wrap; }
     .add .select { width: 100%; border-right: 0; border-bottom: 1px solid var(--line); }

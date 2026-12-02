@@ -134,3 +134,13 @@ a:hover { text-decoration-color: currentColor; }
 ::-webkit-scrollbar { width: 10px; height: 10px; }
 ::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 999px; border: 3px solid var(--bg); }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition-duration: .01ms !important; animation-duration: .01ms !important; } }
+
+/* Repository table: columns share the width, so long version tags wrap instead of stretching or truncating. */
+.repo-cols { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1.5fr) 96px 300px; column-gap: 28px; align-items: center; }
+@media (max-width: 1100px) {
+  .repo-cols { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "name acts" "ver ver"; row-gap: 8px; }
+  .repo-cols > .name { grid-area: name; } .repo-cols > .ver { grid-area: ver; } .repo-cols > .acts { grid-area: acts; }
+}
+@media (max-width: 760px) {
+  .repo-cols { grid-template-columns: 1fr; grid-template-areas: "name" "ver" "acts"; }
+}
