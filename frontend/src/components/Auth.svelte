@@ -2,6 +2,7 @@
   import { session, signIn, toast } from '../lib/store.svelte.js';
   import { api } from '../lib/api.js';
   import Icon from './Icon.svelte';
+  import BrandLogo from './BrandLogo.svelte';
 
   let mode = $state('login');           // login | register
   let username = $state('');
@@ -28,7 +29,7 @@
 
 <main>
   <div class="wrap">
-    <div class="mark"><Icon name="box" size={22} /></div>
+    <div class="mark"><BrandLogo size={44} /></div>
     <h1>{mode === 'login' ? 'Sign in to Hubrise' : 'Create your account'}</h1>
     <p class="sub">
       {mode === 'login' ? 'Track releases across your repositories and get notified when something ships.' : 'The first account on a new instance becomes the administrator.'}
@@ -61,7 +62,7 @@
 <style>
   main { min-height: 100dvh; display: grid; grid-template-rows: 1fr auto; padding: 24px 16px; }
   .wrap { width: min(380px, 100%); margin: auto; display: grid; gap: 14px; align-content: center; }
-  .mark { width: 44px; height: 44px; display: grid; place-items: center; border-radius: 10px; background: var(--ink); color: var(--on-ink); margin-bottom: 8px; }
+  .mark { margin-bottom: 8px; }
   h1 { font-size: 28px; line-height: 1.15; font-weight: 600; letter-spacing: -.03em; }
   .sub { color: var(--text-2); font-size: 15px; margin-bottom: 10px; max-width: 34ch; }
   form { display: grid; gap: 14px; }

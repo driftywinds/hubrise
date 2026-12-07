@@ -364,6 +364,13 @@ GITEA_KNOWN_INSTANCES = {
 }
 
 
+def _split_repository_url(repo_url):
+    """Return (host, path parts) for a pasted repository URL. A missing scheme is assumed https."""
+    parsed = urllib.parse.urlparse(repo_url if '//' in repo_url else f'https://{repo_url}')
+    parts = [part for part in parsed.path.strip('/').split('/') if part]
+    return (parsed.hostname or '').lower(), parts
+
+
 class GiteaCompatibleAPI:
     """Handler for Gitea-compatible Releases API (Codeberg, Gitea, Forgejo).
     All three share the same API structure at /api/v1/.
@@ -897,6 +904,7 @@ def repositories():
         owner = None
         name = None
         instance_url = None
+        repo_host, repo_path = _split_repository_url(repo_url)
 
         # GitHub
         if 'github.com/' in repo_url:
@@ -933,6 +941,13 @@ def repositories():
             # Detect if self-hosted
             if host_part not in ('gitlab.com', 'www.gitlab.com'):
                 instance_url = host_part
+
+        # Codeberg is URL-addressable, so auto-detect it just like GitHub and GitLab.
+        elif not requested_platform and repo_host in ('codeberg.org', 'www.codeberg.org'):
+            platform = 'codeberg'
+            if len(repo_path) < 2:
+                return jsonify({'error': 'Invalid Codeberg URL: expected codeberg.org/owner/repo'}), 400
+            owner, name = repo_path[0], repo_path[1]
 
         # Gitea-compatible platforms (user must specify platform via dropdown)
         elif requested_platform in GITEA_COMPATIBLE_PLATFORMS:

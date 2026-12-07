@@ -45,7 +45,7 @@ Hubrise is a small, self-hosted service that watches your repositories and tells
 | :--- | :--- | :--- |
 | **GitHub** | Paste `https://github.com/owner/repo` | Public repositories work out of the box; tokens unlock private ones |
 | **GitLab** | Paste `https://gitlab.com/group/project` | Self-hosted GitLab and subgroup paths are supported |
-| **Codeberg** | Select **Codeberg**, then paste the URL | |
+| **Codeberg** | Paste `https://codeberg.org/owner/repo` | Detected from the URL, like GitHub and GitLab |
 | **Gitea** | Select **Gitea**, then paste your instance URL | Works with any Gitea instance |
 | **Forgejo** | Select **Forgejo**, then paste your instance URL | Works with any Forgejo instance |
 

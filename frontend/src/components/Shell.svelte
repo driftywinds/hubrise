@@ -1,6 +1,7 @@
 <script>
   import { session, signOut, prefs, setTheme, setHour24, cycleTheme } from '../lib/store.svelte.js';
   import Icon from './Icon.svelte';
+  import BrandLogo from './BrandLogo.svelte';
   import Toggle from './Toggle.svelte';
   import Repositories from './Repositories.svelte';
   import Endpoints from './Endpoints.svelte';
@@ -25,7 +26,7 @@
 <div class="app">
   <header class="rail">
     <div class="brand">
-      <span class="logo"><Icon name="box" size={16} /></span>
+      <span class="logo"><BrandLogo size={28} /></span>
       <span class="word">Hubrise</span>
       <button class="btn ghost icon sm themebtn" onclick={cycleTheme} aria-label="Theme: {prefs.theme}. Click to change" title="Theme: {prefs.theme}">
         <Icon name={themeIcon} />
@@ -96,7 +97,7 @@
   /* Rail */
   .rail { position: sticky; top: 0; height: 100dvh; display: flex; flex-direction: column; gap: 22px; padding: 18px 12px; border-right: 1px solid var(--line); background: var(--bg); }
   .brand { display: flex; align-items: center; gap: 10px; padding: 0 6px; }
-  .logo { width: 28px; height: 28px; border-radius: 7px; display: grid; place-items: center; background: var(--ink); color: var(--on-ink); }
+  .logo { display: grid; }
   .word { font-weight: 650; letter-spacing: -.02em; font-size: 17px; flex: 1; }
   nav { display: grid; gap: 2px; }
   .nav { display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 10px; border: 0; border-radius: var(--radius-sm); background: none; color: var(--text-2); font-weight: 500; font-size: 14px; cursor: pointer; text-align: left; transition: background .12s, color .12s; position: relative; }
