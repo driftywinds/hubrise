@@ -17,11 +17,16 @@
   const fromHash = () => { const h = location.hash.slice(1); return ['repos', 'notify', 'admin', 'account'].includes(h) ? h : 'repos'; };
   let view = $state(fromHash());
   $effect(() => { if (view === 'admin' && !session.user?.is_admin) view = 'repos'; });
-  const go = (id) => { view = id; history.replaceState(null, '', '#' + id); scrollTo(0, 0); };
+  const go = (id) => {
+    if (view === id) return;
+    view = id;
+    history.pushState(null, '', '#' + id);
+    scrollTo(0, 0);
+  };
   const themeIcon = $derived({ light: 'sun', dark: 'moon', system: 'monitor' }[prefs.theme]);
 </script>
 
-<svelte:window onhashchange={() => (view = fromHash())} />
+<svelte:window onhashchange={() => (view = fromHash())} onpopstate={() => (view = fromHash())} />
 
 <div class="app">
   <header class="rail">

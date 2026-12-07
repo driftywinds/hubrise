@@ -17,7 +17,8 @@
   let nu = $state(''), np = $state(''), na = $state(false);
   let tp = $state('github'), tl = $state(''), ti = $state(''), tt = $state('');
 
-  const selfHosted = $derived(tp === 'gitea' || tp === 'forgejo');
+  const needsInstance = $derived(tp === 'gitea' || tp === 'forgejo');
+  const showsInstance = $derived(tp === 'gitlab' || needsInstance);
   const tokenHints = { github: 'ghp_…', gitlab: 'glpat-…', codeberg: 'Codeberg access token', gitea: 'Gitea access token', forgejo: 'Forgejo access token' };
 
   async function load() {
@@ -74,13 +75,16 @@
 
   async function addToken(e) {
     e.preventDefault();
+    if (needsInstance && !ti.trim()) return toast('Enter the instance URL for this token.', 'error');
+    const payload = { token: tt.trim(), platform: tp, label: tl.trim() };
+    if (showsInstance && ti.trim()) payload.instance_url = ti.trim();
     try {
-      await api.post('/api/admin/tokens', { token: tt.trim(), platform: tp, label: tl.trim(), instance_url: ti.trim() || undefined });
+      await api.post('/api/admin/tokens', payload);
       toast('Token added.', 'success'); tt = tl = ti = ''; await load();
     } catch (err) { toast(err.message, 'error'); }
   }
   async function removeToken(t) {
-    if (!(await ask({ title: 'Delete this token?', message: `${platformLabel(t.platform)} requests will fall back to unauthenticated limits if no other token is set.`, confirmLabel: 'Delete token', danger: true }))) return;
+    if (!(await ask({ title: 'Delete this token?', message: `${platformLabel(t.platform)} requests for ${t.instance_url || 'the public instance'} will fall back to unauthenticated limits if no other token is set.`, confirmLabel: 'Delete token', danger: true }))) return;
     try { await api.del('/api/admin/tokens', { id: t.id }); toast('Token deleted.', 'success'); await load(); }
     catch (e) { toast(e.message, 'error'); }
   }
@@ -133,13 +137,13 @@
     </div>
 
     <div class="panel block">
-      <div class="head"><h2>Access tokens</h2><p class="hint">Tokens raise API rate limits and unlock private repositories. Hubrise rotates through them when one runs low.</p></div>
+      <div class="head"><h2>Access tokens</h2><p class="hint">Tokens raise API rate limits and unlock private repositories. Hubrise rotates through them when one runs low, and only sends a token to the instance it was added for.</p></div>
       <form class="tform" onsubmit={addToken}>
         <div class="field"><label for="tp">Platform</label>
-          <select id="tp" class="select" bind:value={tp}>{#each PLATFORMS as p}<option value={p.id}>{p.label}</option>{/each}</select></div>
+          <select id="tp" class="select" bind:value={tp} onchange={() => (ti = '')}>{#each PLATFORMS as p}<option value={p.id}>{p.label}</option>{/each}</select></div>
         <div class="field"><label for="tl">Label <span class="muted">(optional)</span></label><input id="tl" class="input" bind:value={tl} placeholder="CI token" /></div>
-        {#if selfHosted}
-          <div class="field wide"><label for="ti">Instance <span class="muted">(self-hosted)</span></label><input id="ti" class="input mono" bind:value={ti} placeholder="git.example.com" autocapitalize="none" /></div>
+        {#if showsInstance}
+          <div class="field wide"><label for="ti">Instance {#if needsInstance}<span class="muted">(required)</span>{:else}<span class="muted">(optional, defaults to gitlab.com)</span>{/if}</label><input id="ti" class="input mono" bind:value={ti} placeholder="git.example.com" autocapitalize="none" spellcheck="false" required={needsInstance} /></div>
         {/if}
         <div class="field wide"><label for="tt">Token</label><input id="tt" class="input mono" type="password" bind:value={tt} placeholder={tokenHints[tp]} autocomplete="off" required /></div>
         <div class="wide"><button class="btn primary"><Icon name="plus" size={16} />Add token</button></div>

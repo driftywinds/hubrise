@@ -44,7 +44,7 @@ Hubrise is a small, self-hosted service that watches your repositories and tells
 | Platform | How to add it | Notes |
 | :--- | :--- | :--- |
 | **GitHub** | Paste `https://github.com/owner/repo` | Public repositories work out of the box; tokens unlock private ones |
-| **GitLab** | Paste `https://gitlab.com/group/project` | Self-hosted GitLab and subgroup paths are supported |
+| **GitLab** | Paste `https://gitlab.com/group/project` | Self-hosted GitLab and subgroup paths are supported; choose **GitLab** if the hostname doesn’t contain `gitlab` |
 | **Codeberg** | Paste `https://codeberg.org/owner/repo` | Detected from the URL, like GitHub and GitLab |
 | **Gitea** | Select **Gitea**, then paste your instance URL | Works with any Gitea instance |
 | **Forgejo** | Select **Forgejo**, then paste your instance URL | Works with any Forgejo instance |
@@ -116,19 +116,23 @@ Add an endpoint under **Notifications**, give it a name, and press **Test** to c
 
 ## Configuration
 
-Hubrise reads two environment variables. Everything else — polling interval, registration, users and API tokens — is managed from the **Admin** page.
+Hubrise reads these environment variables; the Compose file passes them through from `.env` (copy [`.env.example`](.env.example) to get started). Everything else — polling interval, registration, users and API tokens — is managed from the **Admin** page.
 
 | Variable | Default | What it does |
 | :--- | :--- | :--- |
 | `DATABASE_PATH` | `sqlite:///github_monitor.db` | Where the SQLite database lives. Compose sets it to `/app/data/github_monitor.db`, mounted from `./data`. |
 | `TELEGRAM_BOT_TOKEN` | unset | Optional. Enables a shared Telegram bot for everyone on your instance, so users do not have to create their own. |
+| `SECRET_KEY` | generated and stored in `/app/data` | Flask session signing key. Set it explicitly if you run more than one instance against the same database. |
+| `COOKIE_SECURE` | `false` | Set to `true` when Hubrise is served over HTTPS so session cookies are only sent over TLS. |
+| `ALLOW_PRIVATE_ENDPOINTS` | `false` | Allows repository instances and Apprise endpoints that resolve to private or loopback addresses. Needed for a LAN Gitea, not recommended for public instances. |
+| `PUID` / `PGID` | `1000` | Owner used for `./data` by the container entrypoint. Change these if your host user has a different UID/GID. |
 
 ### Shared Telegram bot
 
 If you want one bot for the whole instance:
 
 1. Create a bot with [@BotFather](https://t.me/BotFather) and copy its token.
-2. Put `TELEGRAM_BOT_TOKEN=<your token>` in a `.env` file next to `compose.yml`.
+2. Copy `.env.example` to `.env` and put `TELEGRAM_BOT_TOKEN=<your token>` in it.
 3. Run `docker compose up -d` again.
 
 The Notifications page then offers **Hubrise Telegram bot** as an endpoint type; users send `/start` to your bot, paste their chat ID, and they are done.
@@ -143,10 +147,16 @@ The backend is Flask with SQLAlchemy and SQLite. The interface is a [Svelte 5](h
 python3 -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install --no-cache-dir -r requirements.txt
-python app.py                      # http://localhost:5000
+python app.py                      # http://localhost:5000, Flask dev server
 ```
 
 The database and its tables are created automatically on first run.
+
+For a production-style local server, use the same entrypoint as the container:
+
+```bash
+python serve.py                    # Waitress, http://localhost:5000
+```
 
 ### UI
 
@@ -167,10 +177,13 @@ To let Flask serve your local build instead, run `npm run build` in `frontend/` 
 ```
 hubrise/
 ├── app.py            Flask API, polling worker and notification delivery
+├── serve.py          Waitress entrypoint used by the Docker image
 ├── frontend/         Svelte 5 + Vite interface
 ├── templates/        Legacy single-file UI, used only when no build exists
 ├── assets/           Icon and README screenshots
 ├── compose.yml
+├── .env.example
+├── docker-entrypoint.sh
 └── Dockerfile        Builds the UI, then the Python image
 ```
 

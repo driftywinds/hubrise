@@ -1,13 +1,16 @@
-from flask import Flask, render_template, request, jsonify, session, redirect, url_for, send_from_directory
+from flask import Flask, render_template, request, jsonify, session, redirect, url_for, send_from_directory, g
 from flask_sqlalchemy import SQLAlchemy
 from werkzeug.security import generate_password_hash, check_password_hash
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+import ipaddress
 import secrets
+import socket
 import threading
 import time
 import requests
 import json
 import os
+import re
 import urllib.parse
 from functools import wraps
 
@@ -22,7 +25,11 @@ UI_DIR = next(
 
 # static_url_path='' serves /assets/* and /favicon.svg straight from the build output.
 app = Flask(__name__, static_folder=UI_DIR, static_url_path='')
-app.config['SECRET_KEY'] = secrets.token_hex(32)
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE='Lax',
+    SESSION_COOKIE_SECURE=os.getenv('COOKIE_SECURE', '').lower() in ('1', 'true', 'yes', 'on'),
+)
 
 # Configuration
 # Support environment variable for database path
@@ -35,7 +42,129 @@ app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 # Shared Telegram Bot Configuration
 app.config['TELEGRAM_BOT_TOKEN'] = os.getenv('TELEGRAM_BOT_TOKEN')
 
+# Keep sessions valid across restarts: use an explicit key when provided, otherwise persist
+# a generated key next to the SQLite database (which is usually a mounted volume).
+def _database_directory():
+    raw = os.getenv('DATABASE_PATH', 'github_monitor.db')
+    if raw.startswith('sqlite:///'):
+        path = raw[len('sqlite:///'):]
+    elif raw.startswith('sqlite://'):
+        path = raw[len('sqlite://'):]
+    else:
+        path = raw
+    if not path or path == ':memory:':
+        return _here
+    return os.path.dirname(os.path.abspath(path)) or _here
+
+
+def _load_secret_key():
+    configured = os.getenv('SECRET_KEY')
+    if configured:
+        return configured
+    directory = _database_directory()
+    path = os.path.join(directory, '.hubrise_secret')
+    try:
+        if os.path.isfile(path):
+            with open(path, 'r', encoding='utf-8') as fh:
+                saved = fh.read().strip()
+            if saved:
+                return saved
+        key = secrets.token_hex(32)
+        os.makedirs(directory, exist_ok=True)
+        with open(path, 'w', encoding='utf-8') as fh:
+            fh.write(key)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        return key
+    except OSError as exc:
+        print(f"Warning: could not persist a session secret at {path}: {exc}")
+        return secrets.token_hex(32)
+
+
+app.config['SECRET_KEY'] = _load_secret_key()
+
 db = SQLAlchemy(app)
+
+
+# ── Shared helpers ─────────────────────────────────────────────────────────────
+_ALLOW_PRIVATE_ENDPOINTS = os.getenv('ALLOW_PRIVATE_ENDPOINTS', '').lower() in ('1', 'true', 'yes', 'on')
+
+# Apprise schemes that open an HTTP(S)-style connection to the host in the URL. Other
+# schemes (discord://, tgram://, mailto://…) use opaque hosts/tokens rather than DNS.
+_WEB_ENDPOINT_SCHEMES = {
+    'http', 'https', 'json', 'xml', 'form', 'webhook',
+    'ntfy', 'gotify', 'matrix', 'mattermost', 'rocketchat', 'zulip',
+}
+
+
+def _utcnow_naive():
+    """SQLite stores naive datetimes, so internal UTC values stay naive."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _as_naive_utc(value):
+    if value is None:
+        return None
+    if value.tzinfo is not None:
+        return value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
+
+
+def _parse_release_time(value):
+    """Parse a platform's ISO-8601 release timestamp into naive UTC."""
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    return _as_naive_utc(parsed)
+
+
+def _json_dict():
+    """Return a JSON object body, or None for missing/null/array/invalid bodies."""
+    data = request.get_json(silent=True)
+    return data if isinstance(data, dict) else None
+
+
+def _host_is_safe(host):
+    """Reject loopback, private and link-local targets unless explicitly allowed."""
+    if _ALLOW_PRIVATE_ENDPOINTS:
+        return True
+    host = (host or '').strip().lower().strip('[]')
+    if not host:
+        return False
+    if host in ('localhost', 'localhost.localdomain') or host.endswith('.local'):
+        return False
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except (OSError, ValueError):
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        address = str(info[4][0]).split('%', 1)[0]
+        try:
+            parsed = ipaddress.ip_address(address)
+        except ValueError:
+            return False
+        if not parsed.is_global or parsed.is_multicast:
+            return False
+    return True
+
+
+def _web_url_is_safe(url):
+    """SSRF guard for Apprise endpoints that fetch a host over HTTP(S)."""
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        return False
+    scheme = (parsed.scheme or '').lower()
+    if scheme not in _WEB_ENDPOINT_SCHEMES:
+        return True
+    return bool(parsed.hostname) and _host_is_safe(parsed.hostname)
 
 # Database Models
 class User(db.Model):
@@ -57,8 +186,10 @@ class Repository(db.Model):
     instance_url = db.Column(db.String(500))
     latest_release = db.Column(db.String(100))
     latest_release_url = db.Column(db.String(500))
+    latest_release_published_at = db.Column(db.DateTime)
     latest_release_body = db.Column(db.Text)
     notify_pre_releases = db.Column(db.Boolean, default=False)
+    initialized = db.Column(db.Boolean, default=False)
     last_checked = db.Column(db.DateTime)
     added_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
 
@@ -96,12 +227,12 @@ class GitHubAPI:
             return None
         
         # Find token with available rate limit
-        now = datetime.now(timezone.utc)
+        now = _utcnow_naive()
         for i in range(len(tokens)):
             idx = (self.current_token_index + i) % len(tokens)
             token = tokens[idx]
-            
-            if token.rate_limit_remaining > 0 or (token.rate_limit_reset and token.rate_limit_reset < now):
+            reset_at = _as_naive_utc(token.rate_limit_reset)
+            if (token.rate_limit_remaining or 0) > 0 or (reset_at and reset_at < now):
                 self.current_token_index = idx
                 return token.token
         
@@ -161,15 +292,15 @@ class GitHubAPI:
             self._update_rate_limit(token, resp)
             
             if resp.status_code == 200:
-                releases = resp.json()
+                releases = [release for release in resp.json() if not release.get('draft')]
                 if releases:
-                    # Return the most recent release (first in list)
+                    # Return the most recent published release (first in list)
                     data = releases[0]
                     return {
                         'tag_name': data.get('tag_name'),
                         'html_url': data.get('html_url'),
                         'name': data.get('name'),
-                        'body': data.get('body', '')[:2000],
+                        'body': (data.get('body') or '')[:2000],
                         'published_at': data.get('published_at'),
                         'prerelease': data.get('prerelease', False)
                     }
@@ -192,9 +323,15 @@ class GitHubAPI:
             if remaining:
                 token_obj = PlatformToken.query.filter_by(token=token).first()
                 if token_obj:
-                    token_obj.rate_limit_remaining = int(remaining)
+                    try:
+                        token_obj.rate_limit_remaining = max(0, int(remaining))
+                    except (TypeError, ValueError):
+                        return
                     if reset:
-                        token_obj.rate_limit_reset = datetime.fromtimestamp(int(reset), tz=timezone.utc)
+                        try:
+                            token_obj.rate_limit_reset = datetime.fromtimestamp(int(reset), tz=timezone.utc).replace(tzinfo=None)
+                        except (TypeError, ValueError, OSError):
+                            pass
                     db.session.commit()
 
     def test_token(self, token):
@@ -216,17 +353,23 @@ class GitLabAPI:
     def __init__(self):
         self.current_token_index = 0
 
-    def get_token(self):
-        tokens = PlatformToken.query.filter_by(platform='gitlab').all()
+    def get_token(self, instance_url=None):
+        # A token is only valid for the instance it was configured for. Global GitLab
+        # tokens (instance_url is empty) belong to gitlab.com and are never sent to
+        # self-hosted hosts added by other users.
+        tokens = [
+            token for token in PlatformToken.query.filter_by(platform='gitlab').all()
+            if _token_is_for_instance(token, instance_url)
+        ]
         if not tokens:
             return None
 
-        now = datetime.now(timezone.utc)
+        now = _utcnow_naive()
         for i in range(len(tokens)):
             idx = (self.current_token_index + i) % len(tokens)
             token = tokens[idx]
-
-            if token.rate_limit_remaining > 0 or (token.rate_limit_reset and token.rate_limit_reset < now):
+            reset_at = _as_naive_utc(token.rate_limit_reset)
+            if (token.rate_limit_remaining or 0) > 0 or (reset_at and reset_at < now):
                 self.current_token_index = idx
                 return token.token
 
@@ -239,7 +382,7 @@ class GitLabAPI:
 
     def _build_release_html_url(self, project_path, tag_name, instance_url=None):
         base = self._build_base_url(instance_url)
-        return f"{base}/{project_path}/-/releases/{tag_name}"
+        return f"{base}/{project_path}/-/releases/{urllib.parse.quote(tag_name, safe='')}"
 
     def _update_rate_limit(self, token, resp):
         if token:
@@ -248,17 +391,20 @@ class GitLabAPI:
             if remaining:
                 token_obj = PlatformToken.query.filter_by(token=token).first()
                 if token_obj:
-                    token_obj.rate_limit_remaining = int(remaining)
+                    try:
+                        token_obj.rate_limit_remaining = max(0, int(remaining))
+                    except (TypeError, ValueError):
+                        return
                     if reset:
                         try:
-                            token_obj.rate_limit_reset = datetime.fromtimestamp(int(reset), tz=timezone.utc)
-                        except (ValueError, OSError):
+                            # GitLab's RateLimit-Reset is seconds until the window resets.
+                            token_obj.rate_limit_reset = _utcnow_naive() + timedelta(seconds=max(0, int(reset)))
+                        except (TypeError, ValueError):
                             pass
                     db.session.commit()
 
     def _fetch_releases(self, url, headers):
-        """Make the API request and process the response into release data.
-        Returns (release_dict, used_token) on success, or None on failure."""
+        """Fetch releases from the GitLab API. Returns a list or None."""
         resp = requests.get(url, headers=headers, timeout=30)
         used_token = headers.get('PRIVATE-TOKEN')
         self._update_rate_limit(used_token, resp)
@@ -276,16 +422,17 @@ class GitLabAPI:
         if not releases:
             return None
 
-        if include_prereleases:
-            data = releases[0]
-        else:
-            data = None
-            for release in releases:
-                if not release.get('prerelease', False):
-                    data = release
-                    break
-            if not data:
-                data = releases[0]
+        # Upcoming releases are not shipped yet. GitLab has no prerelease flag, so a
+        # conservative tag heuristic provides the best-effort "include pre-releases" behaviour.
+        candidates = [release for release in releases if not release.get('upcoming_release')]
+        data = None
+        for release in candidates:
+            is_pre = _tag_is_prerelease(release.get('tag_name'))
+            if include_prereleases or not is_pre:
+                data = release
+                break
+        if not data:
+            return None
 
         tag_name = data.get('tag_name', '')
         return {
@@ -294,7 +441,7 @@ class GitLabAPI:
             'name': data.get('name'),
             'body': (data.get('description') or '')[:2000],
             'published_at': data.get('released_at'),
-            'prerelease': data.get('prerelease', False)
+            'prerelease': _tag_is_prerelease(tag_name)
         }
 
     def get_latest_release(self, project_path, include_prereleases=False, instance_url=None):
@@ -315,7 +462,7 @@ class GitLabAPI:
         url = f"{base_url}/api/v4/projects/{encoded_path}/releases?per_page=20"
 
         releases = None
-        token = self.get_token()
+        token = self.get_token(instance_url)
 
         try:
             # Try with token first (may return None if token is invalid/expired)
@@ -355,20 +502,75 @@ class GitLabAPI:
 gitlab_api = GitLabAPI()
 
 
-# Supported Gitea-compatible platforms and their known instances
+# Supported Gitea-compatible platforms and their known public instances
 GITEA_COMPATIBLE_PLATFORMS = ('codeberg', 'gitea', 'forgejo')
 GITEA_KNOWN_INSTANCES = {
     'codeberg': 'codeberg.org',
     'gitea': 'demo.gitea.com',
-    'forgejo': None,  # Forgejo is self-hosted only
+    'forgejo': None,
 }
+GITHUB_HOSTS = ('github.com', 'www.github.com')
+GITLAB_HOSTS = ('gitlab.com', 'www.gitlab.com')
+CODEBERG_HOSTS = ('codeberg.org', 'www.codeberg.org')
+_REPO_SEGMENT_RE = re.compile(r'^[A-Za-z0-9._-]+$')
+_PRERELEASE_TAG_RE = re.compile(r'[-.](alpha|beta|rc|pre|preview|dev|nightly|snapshot|canary)([.\-]|$)', re.IGNORECASE)
+
+
+def _tag_is_prerelease(tag):
+    """Best-effort prerelease detection for platforms without a prerelease flag."""
+    return bool(tag and _PRERELEASE_TAG_RE.search(tag))
 
 
 def _split_repository_url(repo_url):
-    """Return (host, path parts) for a pasted repository URL. A missing scheme is assumed https."""
+    """Return (host, port, raw path parts) for a pasted repository URL. A missing scheme is assumed https."""
     parsed = urllib.parse.urlparse(repo_url if '//' in repo_url else f'https://{repo_url}')
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
     parts = [part for part in parsed.path.strip('/').split('/') if part]
-    return (parsed.hostname or '').lower(), parts
+    return (parsed.hostname or '').lower(), port, parts
+
+
+def _clean_repo_path(parts, stop_at_dash=False):
+    """Decode, validate and trim a repository path. Returns None when it is unsafe."""
+    if stop_at_dash and '-' in parts:
+        parts = parts[:parts.index('-')]
+    cleaned = []
+    for index, part in enumerate(parts):
+        text = urllib.parse.unquote(part)
+        if index == len(parts) - 1 and text.endswith('.git'):
+            text = text[:-4]
+        if text in ('', '.', '..') or '/' in text or '\\' in text:
+            return None
+        if not _REPO_SEGMENT_RE.match(text):
+            return None
+        cleaned.append(text)
+    return cleaned or None
+
+
+def _authority(host, port=None):
+    """Host[:port] suitable for an instance URL, bracketing IPv6 literals."""
+    if not port or port == 443:
+        return host
+    if ':' in host:
+        return f'[{host}]:{port}'
+    return f'{host}:{port}'
+
+
+def _instance_for(platform, host, port=None):
+    """Return the instance_url to store for a repository or token host."""
+    if platform == 'github':
+        return None
+    if platform == 'gitlab' and host in GITLAB_HOSTS and port in (None, 443):
+        return None
+    if platform == 'codeberg' and host in CODEBERG_HOSTS and port in (None, 443):
+        return None
+    return _authority(host, port)
+
+
+def _token_is_for_instance(token, instance_url):
+    return (token.instance_url or '') == (instance_url or '')
 
 
 class GiteaCompatibleAPI:
@@ -380,22 +582,24 @@ class GiteaCompatibleAPI:
         self.current_token_index = 0
 
     def get_token(self, platform, instance_url=None):
-        """Get a token for the specific Gitea-compatible platform and instance."""
-        if instance_url:
-            tokens = PlatformToken.query.filter_by(platform=platform, instance_url=instance_url).all()
-            if not tokens:
-                tokens = PlatformToken.query.filter_by(platform=platform, instance_url=None).all()
-        else:
-            tokens = PlatformToken.query.filter_by(platform=platform).all()
+        """Get a token for the specific Gitea-compatible platform and instance.
+
+        Tokens are never borrowed across instances: a token configured for one host is
+        not sent to a different (possibly user-supplied) host.
+        """
+        tokens = [
+            token for token in PlatformToken.query.filter_by(platform=platform).all()
+            if _token_is_for_instance(token, instance_url)
+        ]
         if not tokens:
             return None
 
-        now = datetime.now(timezone.utc)
+        now = _utcnow_naive()
         for i in range(len(tokens)):
             idx = (self.current_token_index + i) % len(tokens)
             token = tokens[idx]
-
-            if token.rate_limit_remaining > 0 or (token.rate_limit_reset and token.rate_limit_reset < now):
+            reset_at = _as_naive_utc(token.rate_limit_reset)
+            if (token.rate_limit_remaining or 0) > 0 or (reset_at and reset_at < now):
                 self.current_token_index = idx
                 return token.token
 
@@ -412,7 +616,7 @@ class GiteaCompatibleAPI:
 
     def _build_release_html_url(self, owner, repo, tag_name, base_url):
         """Build the HTML URL for a release."""
-        return f"{base_url}/{owner}/{repo}/releases/tag/{tag_name}"
+        return f"{base_url}/{owner}/{repo}/releases/tag/{urllib.parse.quote(tag_name, safe='')}"
 
     def _update_rate_limit(self, token, resp):
         """Update rate limit info for the given token."""
@@ -422,11 +626,14 @@ class GiteaCompatibleAPI:
             if remaining:
                 token_obj = PlatformToken.query.filter_by(token=token).first()
                 if token_obj:
-                    token_obj.rate_limit_remaining = int(remaining)
+                    try:
+                        token_obj.rate_limit_remaining = max(0, int(remaining))
+                    except (TypeError, ValueError):
+                        return
                     if reset:
                         try:
-                            token_obj.rate_limit_reset = datetime.fromtimestamp(int(reset), tz=timezone.utc)
-                        except (ValueError, OSError):
+                            token_obj.rate_limit_reset = datetime.fromtimestamp(int(reset), tz=timezone.utc).replace(tzinfo=None)
+                        except (TypeError, ValueError, OSError):
                             pass
                     db.session.commit()
 
@@ -447,16 +654,15 @@ class GiteaCompatibleAPI:
         if not releases:
             return None
 
-        if include_prereleases:
-            data = releases[0]
-        else:
-            data = None
-            for release in releases:
-                if not release.get('prerelease', False):
-                    data = release
-                    break
-            if not data:
-                data = releases[0]
+        data = None
+        for release in releases:
+            if release.get('draft'):
+                continue
+            if include_prereleases or not release.get('prerelease', False):
+                data = release
+                break
+        if not data:
+            return None
 
         tag_name = data.get('tag_name', '')
         return {
@@ -465,7 +671,7 @@ class GiteaCompatibleAPI:
             'name': data.get('name'),
             'body': (data.get('body') or '')[:2000],
             'published_at': data.get('created_at') or data.get('published_at'),
-            'prerelease': data.get('prerelease', False)
+            'prerelease': bool(data.get('prerelease', False))
         }
 
     def get_latest_release(self, owner, repo, include_prereleases=False, platform='gitea', instance_url=None):
@@ -480,7 +686,9 @@ class GiteaCompatibleAPI:
             instance_url: For self-hosted instances (e.g., 'gitea.example.com')
         """
         base_url = self._build_base_url(platform, instance_url)
-        url = f"{base_url}/api/v1/repos/{owner}/{repo}/releases?limit=20"
+        quoted_owner = urllib.parse.quote(owner, safe='')
+        quoted_repo = urllib.parse.quote(repo, safe='')
+        url = f"{base_url}/api/v1/repos/{quoted_owner}/{quoted_repo}/releases?limit=20"
 
         releases = None
         token = self.get_token(platform, instance_url)
@@ -540,30 +748,54 @@ class MonitoringService:
     def __init__(self):
         self.running = False
         self.thread = None
-    
+        self._lock = threading.Lock()
+
     def start(self):
         if not self.running:
             self.running = True
             self.thread = threading.Thread(target=self._monitor_loop, daemon=True)
             self.thread.start()
-    
+
     def stop(self):
         self.running = False
-    
+
+    def run_once(self):
+        """Run one poll. Returns False when another poll is already in progress."""
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            with app.app_context():
+                self._check_repositories()
+            return True
+        finally:
+            self._lock.release()
+
+    def trigger_poll(self):
+        """Start a poll in the background without blocking the HTTP request."""
+        if self._lock.locked():
+            return False
+        threading.Thread(target=self._run_once_safely, daemon=True).start()
+        return True
+
+    def _run_once_safely(self):
+        try:
+            self.run_once()
+        except Exception as e:
+            print(f"Manual poll error: {e}")
+
     def _monitor_loop(self):
         while self.running:
+            interval = 60
             try:
+                self.run_once()
+                # Get polling interval (in minutes) - inside app context
                 with app.app_context():
-                    self._check_repositories()
-                    
-                    # Get polling interval (in minutes) - inside app context
                     config = Config.query.filter_by(key='polling_interval').first()
                     interval = int(config.value) if config else 60
             except Exception as e:
                 print(f"Monitor error: {e}")
-                interval = 60  # Default interval on error
-            
-            time.sleep(interval * 60)
+
+            time.sleep(max(1, interval) * 60)
     
     def _check_repositories(self):
         repos = Repository.query.all()
@@ -598,15 +830,24 @@ class MonitoringService:
                     # Check if this is a new/different release
                     if latest['tag_name'] != repo.latest_release:
                         # New release detected
-                        old_release = repo.latest_release
+                        was_initialized = bool(repo.initialized)
+                        fetched_at = _parse_release_time(latest.get('published_at'))
+                        previous_at = _as_naive_utc(repo.latest_release_published_at)
+                        is_older = bool(fetched_at and previous_at and fetched_at < previous_at)
                         repo.latest_release = latest['tag_name']
                         repo.latest_release_url = latest['html_url']
                         repo.latest_release_body = latest.get('body', '')
+                        if fetched_at:
+                            repo.latest_release_published_at = fetched_at
+                        repo.initialized = True
                         repo.last_checked = datetime.now(timezone.utc)
                         db.session.commit()
 
-                        # Send notifications (only if there was a previous release)
-                        if old_release:
+                        # The very first observation of a repository is a baseline, not news.
+                        # After that, a transition from "no release" to a release is genuinely new.
+                        # Ignore older releases too: turning pre-releases off (or a deleted
+                        # release) must not announce an old tag as if it just shipped.
+                        if was_initialized and not is_older:
                             self._send_notifications(repo, latest)
                     else:
                         # Same release tag — always refresh body/URL to ensure
@@ -614,10 +855,14 @@ class MonitoringService:
                         # the tag but body was empty, or body was truncated)
                         latest_body = latest.get('body', '')
                         latest_url = latest.get('html_url')
+                        fetched_at = _parse_release_time(latest.get('published_at'))
                         if latest_body and latest_body != repo.latest_release_body:
                             repo.latest_release_body = latest_body
                         if latest_url and latest_url != repo.latest_release_url:
                             repo.latest_release_url = latest_url
+                        if fetched_at and (not repo.latest_release_published_at or fetched_at > _as_naive_utc(repo.latest_release_published_at)):
+                            repo.latest_release_published_at = fetched_at
+                        repo.initialized = True
                         repo.last_checked = datetime.now(timezone.utc)
                         db.session.commit()
                 else:
@@ -648,6 +893,8 @@ class MonitoringService:
 
     def _send_notifications(self, repo, release_info):
         user = db.session.get(User, repo.user_id)
+        if not user:
+            return
         endpoints = AppriseEndpoint.query.filter_by(user_id=user.id).all()
     
         # Build display name based on platform
@@ -677,6 +924,9 @@ class MonitoringService:
                 real_url = self._resolve_endpoint(endpoint.endpoint)
             
                 if real_url:
+                    if not _web_url_is_safe(real_url):
+                        print(f"Skipping notification for {user.username}: blocked endpoint host ({endpoint.name})")
+                        continue
                     # Build appropriate body based on endpoint type
                     if real_url.startswith('tgram://'):
                         # Telegram with HTML formatting
@@ -777,23 +1027,77 @@ class MonitoringService:
 
 monitor_service = MonitoringService()
 
-# Authentication decorator
+# Authentication helpers
+_LOGIN_WINDOW_SECONDS = 15 * 60
+_LOGIN_MAX_ATTEMPTS = 10
+_login_failures = {}
+_login_lock = threading.Lock()
+
+
+def _login_key():
+    return request.remote_addr or 'unknown'
+
+
+def _login_is_blocked(key):
+    now = time.monotonic()
+    with _login_lock:
+        entry = _login_failures.get(key)
+        if not entry:
+            return False
+        count, first = entry
+        if now - first > _LOGIN_WINDOW_SECONDS:
+            _login_failures.pop(key, None)
+            return False
+        return count >= _LOGIN_MAX_ATTEMPTS
+
+
+def _record_login_failure(key):
+    now = time.monotonic()
+    with _login_lock:
+        count, first = _login_failures.get(key, (0, now))
+        if now - first > _LOGIN_WINDOW_SECONDS:
+            count, first = 0, now
+        _login_failures[key] = (count + 1, first)
+        if len(_login_failures) > 1000:
+            cutoff = now - _LOGIN_WINDOW_SECONDS
+            _login_failures.update({k: v for k, v in _login_failures.items() if v[1] >= cutoff})
+
+
+def _clear_login_failures(key):
+    with _login_lock:
+        _login_failures.pop(key, None)
+
+
+def _current_user():
+    user_id = session.get('user_id')
+    if not user_id:
+        return None
+    user = db.session.get(User, user_id)
+    if not user:
+        session.clear()
+    return user
+
+
 def login_required(f):
     @wraps(f)
     def decorated(*args, **kwargs):
-        if 'user_id' not in session:
+        user = _current_user()
+        if not user:
             return jsonify({'error': 'Authentication required'}), 401
+        g.user = user
         return f(*args, **kwargs)
     return decorated
+
 
 def admin_required(f):
     @wraps(f)
     def decorated(*args, **kwargs):
-        if 'user_id' not in session:
+        user = _current_user()
+        if not user:
             return jsonify({'error': 'Authentication required'}), 401
-        user = db.session.get(User, session['user_id'])
-        if not user or not user.is_admin:
+        if not user.is_admin:
             return jsonify({'error': 'Admin access required'}), 403
+        g.user = user
         return f(*args, **kwargs)
     return decorated
 
@@ -807,18 +1111,23 @@ def index():
 
 @app.route('/api/register', methods=['POST'])
 def register():
-    data = request.json
+    data = _json_dict()
+    if data is None:
+        return jsonify({'error': 'Invalid JSON body'}), 400
     username = data.get('username')
     password = data.get('password')
+    username = username.strip() if isinstance(username, str) else ''
+    password = password if isinstance(password, str) else ''
     
     if not username or not password:
         return jsonify({'error': 'Username and password required'}), 400
+    if len(username) > 80:
+        return jsonify({'error': 'Username must be 80 characters or fewer'}), 400
     
     # Check if registrations are disabled
-    with app.app_context():
-        reg_config = Config.query.filter_by(key='registrations_enabled').first()
-        if reg_config and reg_config.value == 'false':
-            return jsonify({'error': 'Registrations are disabled. Contact an administrator.'}), 403
+    reg_config = Config.query.filter_by(key='registrations_enabled').first()
+    if reg_config and reg_config.value == 'false':
+        return jsonify({'error': 'Registrations are disabled. Contact an administrator.'}), 403
     
     if User.query.filter_by(username=username).first():
         return jsonify({'error': 'Username already exists'}), 400
@@ -838,13 +1147,21 @@ def register():
 
 @app.route('/api/login', methods=['POST'])
 def login():
-    data = request.json
-    username = data.get('username')
-    password = data.get('password')
+    data = _json_dict()
+    if data is None:
+        return jsonify({'error': 'Invalid JSON body'}), 400
+    username = data.get('username') if isinstance(data.get('username'), str) else ''
+    password = data.get('password') if isinstance(data.get('password'), str) else ''
+    key = _login_key()
+
+    if _login_is_blocked(key):
+        return jsonify({'error': 'Too many login attempts. Try again in a few minutes.'}), 429
     
     user = User.query.filter_by(username=username).first()
     
     if user and check_password_hash(user.password, password):
+        _clear_login_failures(key)
+        session.clear()
         session['user_id'] = user.id
         session['username'] = user.username
         session['is_admin'] = user.is_admin
@@ -854,6 +1171,7 @@ def login():
             'is_admin': user.is_admin
         })
     
+    _record_login_failure(key)
     return jsonify({'error': 'Invalid credentials'}), 401
 
 @app.route('/api/logout', methods=['POST'])
@@ -864,7 +1182,7 @@ def logout():
 @app.route('/api/user', methods=['GET'])
 @login_required
 def get_user():
-    user = db.session.get(User, session['user_id'])
+    user = g.user
     
     # Check if shared telegram bot is configured on server
     telegram_configured = bool(app.config.get('TELEGRAM_BOT_TOKEN'))
@@ -888,101 +1206,72 @@ def repositories():
             'platform': r.platform,
             'latest_release': r.latest_release,
             'latest_release_url': r.latest_release_url,
-            'latest_release_body': r.latest_release_body,
+            'has_notes': bool(r.latest_release_body),
             'notify_pre_releases': r.notify_pre_releases,
             'last_checked': r.last_checked.isoformat() if r.last_checked else None,
             'added_at': r.added_at.isoformat()
         } for r in repos])
     
     elif request.method == 'POST':
-        data = request.json
-        repo_url = data.get('repo_url', '').strip()
-        requested_platform = data.get('platform', '').strip().lower() if data.get('platform') else None
+        data = _json_dict()
+        if data is None:
+            return jsonify({'error': 'Invalid JSON body'}), 400
+        repo_url = str(data.get('repo_url', '')).strip()
+        requested_platform = data.get('platform')
+        requested_platform = str(requested_platform).strip().lower() if requested_platform else None
 
-        # Determine platform from URL
-        platform = None
-        owner = None
-        name = None
-        instance_url = None
-        repo_host, repo_path = _split_repository_url(repo_url)
+        if requested_platform and requested_platform not in ('github', 'gitlab', 'codeberg', 'gitea', 'forgejo'):
+            return jsonify({'error': 'Invalid platform'}), 400
 
-        # GitHub
-        if 'github.com/' in repo_url:
-            platform = 'github'
-            parts = repo_url.split('github.com/')[-1].strip('/').split('/')
-            if len(parts) >= 2:
-                owner, name = parts[0], parts[1]
+        repo_host, repo_port, raw_parts = _split_repository_url(repo_url)
+        if not repo_url or not repo_host:
+            return jsonify({'error': 'Invalid repository URL'}), 400
+
+        # Pick a platform from the explicit selection, otherwise detect the public hosts.
+        platform = requested_platform
+        if platform is None:
+            if repo_host in GITHUB_HOSTS:
+                platform = 'github'
+            elif repo_host in GITLAB_HOSTS or 'gitlab' in repo_host:
+                platform = 'gitlab'
+            elif repo_host in CODEBERG_HOSTS:
+                platform = 'codeberg'
             else:
-                return jsonify({'error': 'Invalid GitHub URL'}), 400
+                return jsonify({'error': 'Unsupported repository URL. GitHub, GitLab and Codeberg are detected automatically; choose Gitea or Forgejo for your own instance.'}), 400
 
-        # GitLab (includes self-hosted instances)
-        elif 'gitlab' in repo_url:
-            platform = 'gitlab'
-            # Parse the URL to extract project path and instance
-            if '//' in repo_url:
-                after_protocol = repo_url.split('//', 1)[1]
-            else:
-                after_protocol = repo_url
+        if platform == 'github':
+            if repo_host not in GITHUB_HOSTS:
+                return jsonify({'error': 'GitHub repositories must be hosted on github.com'}), 400
+            cleaned = _clean_repo_path(raw_parts[:2])
+            if not cleaned or len(cleaned) < 2:
+                return jsonify({'error': 'Invalid GitHub URL: expected github.com/owner/repo'}), 400
+            owner, name = cleaned
+        elif platform == 'gitlab':
+            if repo_host in GITHUB_HOSTS:
+                return jsonify({'error': 'That is a GitHub URL. Use the GitHub platform or Auto-detect.'}), 400
+            cleaned = _clean_repo_path(raw_parts, stop_at_dash=True)
+            if not cleaned or len(cleaned) < 2:
+                return jsonify({'error': 'Invalid GitLab URL: expected a group/project path'}), 400
+            owner, name = '/'.join(cleaned), cleaned[-1]
+        else:  # codeberg, gitea, forgejo
+            if repo_host in GITHUB_HOSTS or repo_host in GITLAB_HOSTS:
+                return jsonify({'error': f'That is not a {platform.title()} URL'}), 400
+            cleaned = _clean_repo_path(raw_parts[:2])
+            if not cleaned or len(cleaned) < 2:
+                return jsonify({'error': f'Invalid {platform.title()} URL: expected owner/repo'}), 400
+            owner, name = cleaned
 
-            if '/' in after_protocol:
-                host_part = after_protocol.split('/', 1)[0]
-                path_part = after_protocol.split('/', 1)[1].strip('/')
-            else:
-                return jsonify({'error': 'Invalid GitLab URL'}), 400
+        instance_url = _instance_for(platform, repo_host, repo_port)
+        if instance_url and not _host_is_safe(repo_host):
+            return jsonify({'error': 'That instance address is not allowed. Resolve it to a public host or enable ALLOW_PRIVATE_ENDPOINTS.'}), 400
 
-            path_parts = path_part.split('/')
-            if len(path_parts) < 2:
-                return jsonify({'error': 'Invalid GitLab URL: project path too short'}), 400
-
-            # Full project path (supports subgroups)
-            owner = path_part  # e.g., "group/subgroup/project" or "owner/project"
-            name = path_parts[-1]
-
-            # Detect if self-hosted
-            if host_part not in ('gitlab.com', 'www.gitlab.com'):
-                instance_url = host_part
-
-        # Codeberg is URL-addressable, so auto-detect it just like GitHub and GitLab.
-        elif not requested_platform and repo_host in ('codeberg.org', 'www.codeberg.org'):
-            platform = 'codeberg'
-            if len(repo_path) < 2:
-                return jsonify({'error': 'Invalid Codeberg URL: expected codeberg.org/owner/repo'}), 400
-            owner, name = repo_path[0], repo_path[1]
-
-        # Gitea-compatible platforms (user must specify platform via dropdown)
-        elif requested_platform in GITEA_COMPATIBLE_PLATFORMS:
-            platform = requested_platform
-            if '//' in repo_url:
-                after_protocol = repo_url.split('//', 1)[1]
-            else:
-                after_protocol = repo_url
-
-            if '/' in after_protocol:
-                host_part = after_protocol.split('/', 1)[0]
-                path_part = after_protocol.split('/', 1)[1].strip('/')
-            else:
-                return jsonify({'error': 'Invalid URL: could not extract path'}), 400
-
-            path_parts = path_part.split('/')
-            if len(path_parts) < 2:
-                return jsonify({'error': 'Invalid URL: project path too short (expected owner/repo)'}), 400
-
-            owner = path_parts[0]
-            name = path_parts[1]
-
-            known_instance = GITEA_KNOWN_INSTANCES.get(platform)
-            if known_instance and host_part != known_instance:
-                instance_url = host_part
-            elif not known_instance:
-                instance_url = host_part
-
-        else:
-            return jsonify({'error': 'Unsupported repository URL. Currently supported: GitHub (github.com), GitLab (gitlab.com or self-hosted), Codeberg, Gitea, Forgejo (select platform from dropdown)'}), 400
-
-        # Check if already exists
+        # Check by logical identity so trailing slashes or .git suffixes cannot add duplicates.
         existing = Repository.query.filter_by(
             user_id=session['user_id'],
-            repo_url=repo_url
+            platform=platform,
+            repo_owner=owner,
+            repo_name=name,
+            instance_url=instance_url,
         ).first()
 
         if existing:
@@ -1012,7 +1301,9 @@ def repositories():
             instance_url=instance_url,
             latest_release=latest['tag_name'] if latest else None,
             latest_release_url=latest['html_url'] if latest else None,
+            latest_release_published_at=_parse_release_time(latest.get('published_at')) if latest else None,
             latest_release_body=latest.get('body', '') if latest else None,
+            initialized=True,
             last_checked=datetime.now(timezone.utc)
         )
         db.session.add(repo)
@@ -1027,19 +1318,29 @@ def toggle_pre_releases(repo_id):
     if not repo:
         return jsonify({'error': 'Repository not found'}), 404
     
-    data = request.json
-    repo.notify_pre_releases = data.get('enabled', False)
+    data = _json_dict()
+    if data is None:
+        return jsonify({'error': 'Invalid JSON body'}), 400
+    repo.notify_pre_releases = bool(data.get('enabled', False))
     db.session.commit()
     
     return jsonify({'message': 'Pre-release setting updated', 'notify_pre_releases': repo.notify_pre_releases})
 
-@app.route('/api/repositories/<int:repo_id>', methods=['DELETE'])
+@app.route('/api/repositories/<int:repo_id>', methods=['GET', 'DELETE'])
 @login_required
-def delete_repository(repo_id):
+def repository_detail(repo_id):
     repo = Repository.query.filter_by(id=repo_id, user_id=session['user_id']).first()
     if not repo:
         return jsonify({'error': 'Repository not found'}), 404
-    
+
+    if request.method == 'GET':
+        return jsonify({
+            'id': repo.id,
+            'latest_release': repo.latest_release,
+            'latest_release_url': repo.latest_release_url,
+            'latest_release_body': repo.latest_release_body,
+        })
+
     db.session.delete(repo)
     db.session.commit()
     return jsonify({'message': 'Repository deleted'})
@@ -1057,12 +1358,18 @@ def apprise_endpoints():
         } for e in endpoints])
     
     elif request.method == 'POST':
-        data = request.json
-        endpoint = data.get('endpoint', '').strip()
-        name = data.get('name', '').strip()
+        data = _json_dict()
+        if data is None:
+            return jsonify({'error': 'Invalid JSON body'}), 400
+        endpoint = data.get('endpoint', '')
+        name = data.get('name', '')
+        endpoint = endpoint.strip() if isinstance(endpoint, str) else ''
+        name = name.strip() if isinstance(name, str) else ''
         
         if not endpoint:
             return jsonify({'error': 'Endpoint required'}), 400
+        if not _web_url_is_safe(endpoint):
+            return jsonify({'error': 'That endpoint is not allowed. Resolve it to a public host or enable ALLOW_PRIVATE_ENDPOINTS.'}), 400
         
         apprise_ep = AppriseEndpoint(
             user_id=session['user_id'],
@@ -1097,6 +1404,8 @@ def test_apprise_endpoint(endpoint_id):
         real_url = monitor_service._resolve_endpoint(endpoint.endpoint)
         if not real_url:
             return jsonify({'error': 'Failed to resolve endpoint. If this is a shared Telegram bot, contact admin.'}), 400
+        if not _web_url_is_safe(real_url):
+            return jsonify({'error': 'That endpoint is not allowed. Resolve it to a public host or enable ALLOW_PRIVATE_ENDPOINTS.'}), 400
 
         import apprise
         apobj = apprise.Apprise()
@@ -1123,7 +1432,7 @@ def admin_config():
         tokens = PlatformToken.query.all()
 
         return jsonify({
-            'polling_interval': int(interval.value) if interval else 60,
+            'polling_interval': int(interval.value) if interval and str(interval.value).isdigit() else 60,
             'registrations_enabled': reg_enabled.value == 'true' if reg_enabled else True,
             'tokens': [{
                 'id': t.id,
@@ -1137,12 +1446,17 @@ def admin_config():
         })
     
     elif request.method == 'POST':
-        data = request.json
+        data = _json_dict()
+        if data is None:
+            return jsonify({'error': 'Invalid JSON body'}), 400
         
         if 'polling_interval' in data:
-            interval = int(data['polling_interval'])
-            if interval < 1:
-                return jsonify({'error': 'Interval must be at least 1 minute'}), 400
+            try:
+                interval = int(data['polling_interval'])
+            except (TypeError, ValueError):
+                return jsonify({'error': 'Polling interval must be a whole number of minutes'}), 400
+            if interval < 1 or interval > 10080:
+                return jsonify({'error': 'Interval must be between 1 and 10080 minutes'}), 400
             
             config = Config.query.filter_by(key='polling_interval').first()
             if config:
@@ -1153,6 +1467,8 @@ def admin_config():
             db.session.commit()
         
         if 'registrations_enabled' in data:
+            if not isinstance(data['registrations_enabled'], bool):
+                return jsonify({'error': 'registrations_enabled must be true or false'}), 400
             enabled = 'true' if data['registrations_enabled'] else 'false'
             config = Config.query.filter_by(key='registrations_enabled').first()
             if config:
@@ -1168,10 +1484,15 @@ def admin_config():
 @admin_required
 def admin_tokens():
     if request.method == 'POST':
-        data = request.json
-        token = data.get('token', '').strip()
-        platform = data.get('platform', 'github').strip().lower()
-        label = data.get('label', '').strip()
+        data = _json_dict()
+        if data is None:
+            return jsonify({'error': 'Invalid JSON body'}), 400
+        token = data.get('token', '')
+        platform = data.get('platform', 'github')
+        label = data.get('label', '')
+        token = token.strip() if isinstance(token, str) else ''
+        label = label.strip() if isinstance(label, str) else ''
+        platform = platform.strip().lower() if isinstance(platform, str) else 'github'
 
         if not token:
             return jsonify({'error': 'Token required'}), 400
@@ -1179,28 +1500,46 @@ def admin_tokens():
         if platform not in ('github', 'gitlab') + GITEA_COMPATIBLE_PLATFORMS:
             return jsonify({'error': 'Invalid platform. Supported: github, gitlab, codeberg, gitea, forgejo'}), 400
 
+        # Normalise and validate the instance so a token is only ever attached to the
+        # host the administrator explicitly chose.
+        raw_instance = data.get('instance_url', '')
+        instance_text = raw_instance.strip() if isinstance(raw_instance, str) else ''
+        instance_url_val = None
+        if instance_text:
+            parsed_instance = urllib.parse.urlparse(
+                instance_text if '//' in instance_text else f'https://{instance_text}'
+            )
+            instance_host = (parsed_instance.hostname or '').lower()
+            try:
+                instance_port = parsed_instance.port
+            except ValueError:
+                return jsonify({'error': 'Invalid instance URL'}), 400
+            if not instance_host:
+                return jsonify({'error': 'Invalid instance URL'}), 400
+            if not _host_is_safe(instance_host):
+                return jsonify({'error': 'That instance address is not allowed. Resolve it to a public host or enable ALLOW_PRIVATE_ENDPOINTS.'}), 400
+            instance_url_val = _instance_for(platform, instance_host, instance_port)
+
+        if platform == 'github' and instance_text:
+            return jsonify({'error': 'GitHub tokens do not take an instance URL'}), 400
+        if platform in ('gitea', 'forgejo') and not instance_url_val:
+            return jsonify({'error': f'{platform.title()} tokens require an instance URL'}), 400
+
         # Validate the token by making a test call
         try:
             api_handler = get_api_handler(platform)
             if platform == 'github':
                 is_valid = api_handler.test_token(token)
             elif platform == 'gitlab':
-                is_valid = api_handler.test_token(token)
-            elif platform in GITEA_COMPATIBLE_PLATFORMS:
-                instance_url = data.get('instance_url', '').strip() or None
-                is_valid = api_handler.test_token(token, platform=platform, instance_url=instance_url)
+                is_valid = api_handler.test_token(token, instance_url=instance_url_val)
             else:
-                is_valid = True
+                is_valid = api_handler.test_token(token, platform=platform, instance_url=instance_url_val)
 
             if not is_valid:
                 return jsonify({'error': f'Token validation failed for {platform}. Check the token is correct and has the right permissions.'}), 400
         except Exception as e:
             print(f"Token validation error: {e}")
             # Allow adding even if validation fails (network issue)
-
-        instance_url_val = None
-        if platform in GITEA_COMPATIBLE_PLATFORMS:
-            instance_url_val = data.get('instance_url', '').strip() or None
 
         platform_token = PlatformToken(
             token=token,
@@ -1214,8 +1553,11 @@ def admin_tokens():
         return jsonify({'message': f'{platform.title()} token added', 'id': platform_token.id}), 201
 
     elif request.method == 'DELETE':
-        token_id = request.json.get('id')
-        token = db.session.get(PlatformToken, token_id)
+        data = _json_dict()
+        if data is None:
+            return jsonify({'error': 'Invalid JSON body'}), 400
+        token_id = data.get('id')
+        token = db.session.get(PlatformToken, token_id) if isinstance(token_id, int) else None
         if token:
             db.session.delete(token)
             db.session.commit()
@@ -1224,13 +1566,11 @@ def admin_tokens():
 @app.route('/api/admin/poll-now', methods=['POST'])
 @admin_required
 def poll_now():
-    """Trigger an immediate poll of all repositories"""
-    try:
-        with app.app_context():
-            monitor_service._check_repositories()
-        return jsonify({'message': 'Poll completed successfully'})
-    except Exception as e:
-        return jsonify({'error': f'Poll failed: {str(e)}'}), 500
+    """Trigger an immediate background poll of all repositories."""
+    started = monitor_service.trigger_poll()
+    if started:
+        return jsonify({'message': 'Poll started in the background'}), 202
+    return jsonify({'message': 'A poll is already running'}), 202
 
 
 @app.route('/api/admin/debug-repo/<int:repo_id>', methods=['GET'])
@@ -1270,7 +1610,7 @@ def debug_repo(repo_id):
 
             result['api_test'] = {
                 'request_url': api_url,
-                'has_token': bool(gitlab_api.get_token()),
+                'has_token': bool(gitlab_api.get_token(repo.instance_url)),
             }
 
             try:
@@ -1340,7 +1680,7 @@ def debug_repo(repo_id):
 
             result['api_test'] = {
                 'request_url': api_url,
-                '                has_token': bool(gitea_api.get_token(repo.platform, repo.instance_url)),
+                'has_token': bool(gitea_api.get_token(repo.platform, repo.instance_url)),
                 'platform': repo.platform,
             }
 
@@ -1407,13 +1747,21 @@ def admin_users():
         } for u in users])
     
     elif request.method == 'POST':
-        data = request.json
-        username = data.get('username', '').strip()
-        password = data.get('password', '').strip()
+        data = _json_dict()
+        if data is None:
+            return jsonify({'error': 'Invalid JSON body'}), 400
+        username = data.get('username', '')
+        password = data.get('password', '')
         is_admin = data.get('is_admin', False)
+        username = username.strip() if isinstance(username, str) else ''
+        password = password if isinstance(password, str) else ''
         
         if not username or not password:
             return jsonify({'error': 'Username and password required'}), 400
+        if len(username) > 80:
+            return jsonify({'error': 'Username must be 80 characters or fewer'}), 400
+        if not isinstance(is_admin, bool):
+            return jsonify({'error': 'is_admin must be true or false'}), 400
         
         if User.query.filter_by(username=username).first():
             return jsonify({'error': 'Username already exists'}), 400
@@ -1436,7 +1784,13 @@ def admin_user_manage(user_id):
         return jsonify({'error': 'User not found'}), 404
     
     if request.method == 'PUT':
-        data = request.json
+        data = _json_dict()
+        if data is None:
+            return jsonify({'error': 'Invalid JSON body'}), 400
+        if 'is_admin' in data and not isinstance(data['is_admin'], bool):
+            return jsonify({'error': 'is_admin must be true or false'}), 400
+        if 'password' in data and data['password'] is not None and not isinstance(data['password'], str):
+            return jsonify({'error': 'Password must be a string'}), 400
         
         # Prevent removing the last admin
         if 'is_admin' in data and not data['is_admin']:
@@ -1475,78 +1829,71 @@ def get_registrations_enabled():
     enabled = config.value == 'true' if config else True
     return jsonify({'enabled': enabled})
 
-if __name__ == '__main__':
+def init_database():
+    """Create the schema, run lightweight migrations and seed default settings."""
     with app.app_context():
         db.create_all()
-        
-        # Migrate existing database - add latest_release_body column if it doesn't exist
+
         try:
             from sqlalchemy import text
             with db.engine.connect() as conn:
-                # Check if column exists
                 result = conn.execute(text("PRAGMA table_info(repository)")).fetchall()
                 columns = [row[1] for row in result]
-                
+
                 if 'latest_release_body' not in columns:
                     print("Migrating database: Adding latest_release_body column...")
                     conn.execute(text("ALTER TABLE repository ADD COLUMN latest_release_body TEXT"))
                     conn.commit()
-                    print("Migration complete!")
-                
+
                 if 'notify_pre_releases' not in columns:
                     print("Migrating database: Adding notify_pre_releases column...")
                     conn.execute(text("ALTER TABLE repository ADD COLUMN notify_pre_releases BOOLEAN DEFAULT 0"))
                     conn.commit()
-                    print("Migration complete!")
-        except Exception as e:
-            print(f"Migration check: {e}")
-        
-        # Migrate existing database - add platform and instance_url columns
-        try:
-            from sqlalchemy import text
-            with db.engine.connect() as conn:
-                result = conn.execute(text("PRAGMA table_info(repository)")).fetchall()
-                columns = [row[1] for row in result]
+
+                if 'initialized' not in columns:
+                    print("Migrating database: Adding initialized column...")
+                    conn.execute(text("ALTER TABLE repository ADD COLUMN initialized BOOLEAN DEFAULT 0"))
+                    # Existing rows have already been observed; the next tag change is news.
+                    conn.execute(text("UPDATE repository SET initialized = 1"))
+                    conn.commit()
+
+                if 'latest_release_published_at' not in columns:
+                    conn.execute(text("ALTER TABLE repository ADD COLUMN latest_release_published_at DATETIME"))
+                    conn.commit()
 
                 if 'platform' not in columns:
                     print("Migrating database: Adding platform column...")
                     conn.execute(text("ALTER TABLE repository ADD COLUMN platform VARCHAR(20) DEFAULT 'github'"))
                     conn.commit()
-                    print("Migration complete!")
 
                 if 'instance_url' not in columns:
                     print("Migrating database: Adding instance_url column...")
                     conn.execute(text("ALTER TABLE repository ADD COLUMN instance_url VARCHAR(500)"))
                     conn.commit()
-                    print("Migration complete!")
 
-                # Migrate github_token table - add platform and label columns
+                # Older Gitea rows may have relied on the old implicit demo.gitea.com instance.
+                conn.execute(text("UPDATE repository SET instance_url = 'demo.gitea.com' WHERE platform = 'gitea' AND instance_url IS NULL"))
+                conn.commit()
+
                 result = conn.execute(text("PRAGMA table_info(github_token)")).fetchall()
                 columns = [row[1] for row in result]
 
                 if 'platform' not in columns:
                     print("Migrating database: Adding platform column to github_token...")
                     conn.execute(text("ALTER TABLE github_token ADD COLUMN platform VARCHAR(20) DEFAULT 'github'"))
-                    conn.commit()
-                    # Set existing tokens to 'github'
                     conn.execute(text("UPDATE github_token SET platform = 'github' WHERE platform IS NULL"))
                     conn.commit()
-                    print("Migration complete!")
 
                 if 'label' not in columns:
                     print("Migrating database: Adding label column to github_token...")
                     conn.execute(text("ALTER TABLE github_token ADD COLUMN label VARCHAR(100)"))
-                    conn.commit()
-                    # Set default labels for existing tokens
                     conn.execute(text("UPDATE github_token SET label = 'GitHub Token' WHERE label IS NULL"))
                     conn.commit()
-                    print("Migration complete!")
 
                 if 'instance_url' not in columns:
                     print("Migrating database: Adding instance_url column to github_token...")
                     conn.execute(text("ALTER TABLE github_token ADD COLUMN instance_url VARCHAR(500)"))
                     conn.commit()
-                    print("Migration complete!")
         except Exception as e:
             print(f"Migration check: {e}")
 
@@ -1557,8 +1904,21 @@ if __name__ == '__main__':
         if not Config.query.filter_by(key='registrations_enabled').first():
             db.session.add(Config(key='registrations_enabled', value='true'))
         db.session.commit()
-    
+
+
+def bootstrap():
+    """Initialise the database and start the background monitor exactly once."""
+    if getattr(app, '_hubrise_bootstrapped', False):
+        return
+    init_database()
     monitor_service.start()
+    app._hubrise_bootstrapped = True
     print("Starting Hubrise Release Monitor...")
-    print("Access the web interface at: http://0.0.0.0:5000")
-    app.run(debug=True, host='0.0.0.0', port=5000, use_reloader=False)
+
+
+if __name__ == '__main__':
+    bootstrap()
+    debug = os.getenv('FLASK_DEBUG', '').lower() in ('1', 'true', 'yes', 'on')
+    port = int(os.getenv('PORT', '5000'))
+    print(f"Access the web interface at: http://0.0.0.0:{port}")
+    app.run(debug=debug, host='0.0.0.0', port=port, use_reloader=False)

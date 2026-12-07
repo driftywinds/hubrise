@@ -9,14 +9,35 @@
 
   let { repo, ondelete, onchange } = $props();
   let open = $state(false);
-  let html = $derived(open ? renderMarkdown(repo.latest_release_body) : '');
-  let hasNotes = $derived(!!repo.latest_release_body?.trim());
+  let notes = $state('');
+  let loaded = $state(false);
+  let loading = $state(false);
+  let html = $derived(open && loaded ? renderMarkdown(notes) : '');
+  let hasNotes = $derived(repo.has_notes ?? !!repo.latest_release_body);
   // svelte-ignore state_referenced_locally
   let pre = $state(repo.notify_pre_releases);   // local copy so the switch responds instantly
+  $effect(() => { pre = repo.notify_pre_releases; });
 
   async function togglePre(v) {
     try { await api.put(`/api/repositories/${repo.id}/pre-releases`, { enabled: v }); onchange?.(repo.id, v); }
     catch (e) { pre = !v; toast(e.message, 'error'); }
+  }
+
+  async function toggleNotes() {
+    if (open) { open = false; return; }
+    open = true;
+    if (loaded || loading) return;
+    loading = true;
+    try {
+      const detail = await api.get(`/api/repositories/${repo.id}`);
+      notes = detail.latest_release_body || '';
+      loaded = true;
+    } catch (e) {
+      open = false;
+      toast(e.message, 'error');
+    } finally {
+      loading = false;
+    }
   }
 </script>
 
@@ -51,7 +72,7 @@
       <label class="pre"><Toggle bind:checked={pre} onchange={togglePre} label="Include pre-releases for {repoName(repo)}" /><span>Pre-releases</span></label>
       <span class="slot">
         {#if hasNotes}
-          <button class="btn sm" aria-expanded={open} onclick={() => (open = !open)}>
+          <button class="btn sm" aria-expanded={open} onclick={toggleNotes}>
             Notes <span class="chev" class:flip={open}><Icon name="chevron" size={14} /></span>
           </button>
         {/if}
@@ -61,7 +82,9 @@
   </div>
 
   {#if open}
-    <div class="notes md">{@html html}</div>
+    <div class="notes md" aria-busy={loading}>
+      {#if loading}<span class="loading">Loading release notes…</span>{:else}{@html html}{/if}
+    </div>
   {/if}
 </li>
 
@@ -86,6 +109,7 @@
   .slot { width: 80px; display: flex; justify-content: flex-end; }   /* keeps toggles aligned when a row has no notes */
   .chev { display: inline-grid; transition: transform .18s; } .chev.flip { transform: rotate(180deg); }
   .notes { margin: 0 4px 18px; padding: 16px 20px; background: var(--sunken); border: 1px solid var(--line); border-radius: var(--radius); max-height: 480px; overflow: auto; animation: reveal .18s ease-out; }
+  .loading { color: var(--text-3); font-size: 14px; }
   @keyframes reveal { from { opacity: 0; transform: translateY(-4px); } }
 
   /* Mid widths: version drops under the name, still full width */

@@ -1,22 +1,27 @@
-version: '3.8'
-
 services:
   hubrise:
 #    build: .
-    image: ghcr.io/driftywinds/hubrise
+    image: ghcr.io/driftywinds/hubrise:latest
     container_name: hubrise
     ports:
       - "3035:5000"
     volumes:
       # Mount the database directory
       - ./data:/app/data
-      # Optional: Mount static files for custom favicon
-      #- ./static:/app/static
     environment:
       # Optional: Set a custom database path
       - DATABASE_PATH=/app/data/github_monitor.db
       # Optional: Shared Telegram bot, read from .env if present
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
+      # Optional: Persistent Flask session key (otherwise stored in /app/data)
+      - SECRET_KEY=${SECRET_KEY:-}
+      # Set when Hubrise is served over HTTPS
+      - COOKIE_SECURE=${COOKIE_SECURE:-false}
+      # Allow repositories/endpoints on private networks (e.g. a LAN Gitea)
+      - ALLOW_PRIVATE_ENDPOINTS=${ALLOW_PRIVATE_ENDPOINTS:-false}
+      # UID/GID that owns ./data on the host
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
     restart: unless-stopped
     networks:
       - hubrise-net
