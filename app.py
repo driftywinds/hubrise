@@ -2564,10 +2564,10 @@ def admin_user_manage(user_id):
 
 @app.route('/api/config/registrations-enabled', methods=['GET'])
 def get_registrations_enabled():
-    """Public endpoint to check if registrations are enabled"""
+    """Public endpoint to check whether account creation is available."""
     config = Config.query.filter_by(key='registrations_enabled').first()
     enabled = config.value == 'true' if config else True
-    return jsonify({'enabled': enabled})
+    return jsonify({'enabled': enabled, 'setup_required': User.query.count() == 0})
 
 def _table_columns(conn, table):
     return {row[1] for row in conn.execute(text(f'PRAGMA table_info({table})')).fetchall()}

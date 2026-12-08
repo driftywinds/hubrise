@@ -4,13 +4,16 @@ import { api, setUnauthorizedHandler, setCsrfToken } from './api.js';
 export const session = $state({
   ready: false,
   user: null,            // { username, is_admin, telegram_bot_configured }
-  registrationsOpen: true
+  registrationsOpen: true,
+  setupRequired: false
 });
 
 export async function boot() {
   try {
     const r = await fetch('/api/config/registrations-enabled');
-    session.registrationsOpen = (await r.json()).enabled;
+    const config = await r.json();
+    session.registrationsOpen = config.enabled;
+    session.setupRequired = !!config.setup_required;
   } catch { /* keep default */ }
   try {
     const me = await api.get('/api/user');
@@ -36,6 +39,16 @@ export async function signIn(username, password) {
   setCsrfToken(me.csrf_token);
   const { csrf_token, ...user } = me;
   session.user = user;
+  session.setupRequired = false;
+  if (user.theme && ['light', 'dark', 'system'].includes(user.theme)) {
+    prefs.theme = user.theme;
+    write('hubrise-theme', user.theme);
+  }
+  if (typeof user.hour24 === 'boolean') {
+    prefs.hour24 = user.hour24;
+    write('use24HourTime', String(user.hour24));
+  }
+  applyTheme();
 }
 export async function signOut() {
   try { await api.post('/api/logout'); } catch { /* ignore */ }
@@ -84,17 +97,37 @@ export function dismissToast(id) {
 
 /* ── Dialog (replaces confirm()/prompt()) ── */
 export const dialog = $state({ open: false, title: '', message: '', confirmLabel: 'Confirm', danger: false, input: null, value: '', _resolve: null });
+const dialogQueue = [];
+
+function openDialog(item) {
+  Object.assign(dialog, {
+    open: true,
+    title: item.title,
+    message: item.message,
+    confirmLabel: item.confirmLabel,
+    danger: item.danger,
+    input: item.input,
+    value: '',
+    _resolve: item.resolve
+  });
+}
 
 export function ask({ title, message = '', confirmLabel = 'Confirm', danger = false, input = null }) {
   return new Promise((resolve) => {
-    Object.assign(dialog, { open: true, title, message, confirmLabel, danger, input, value: '', _resolve: resolve });
+    const item = { title, message, confirmLabel, danger, input, resolve };
+    if (dialog.open) dialogQueue.push(item);
+    else openDialog(item);
   });
 }
+
 export function answer(ok) {
   const r = dialog._resolve;
   const value = dialog.value;
   const hadInput = dialog.input;
   dialog.open = false;
   dialog._resolve = null;
+  const next = dialogQueue.shift();
+  if (next) queueMicrotask(() => openDialog(next));
   r?.(ok ? (hadInput ? value : true) : (hadInput ? null : false));
 }
+

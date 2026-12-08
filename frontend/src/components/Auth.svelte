@@ -32,7 +32,7 @@
     <div class="mark"><BrandLogo size={44} /></div>
     <h1>{mode === 'login' ? 'Sign in to Hubrise' : 'Create your account'}</h1>
     <p class="sub">
-      {mode === 'login' ? 'Track releases across your repositories and get notified when something ships.' : 'The first account on a new instance becomes the administrator.'}
+      {mode === 'login' ? 'Track releases across your repositories and get notified when something ships.' : session.setupRequired ? 'The first account on this instance becomes the administrator.' : 'Create an account to start tracking releases.'}
     </p>
 
     <form onsubmit={submit}>

@@ -11,6 +11,7 @@
   let deliveryTotal = $state(0);
   let deliveryCounts = $state({});
   let loading = $state(true);
+  let loadError = $state('');
   let deliveryLoading = $state(true);
   let kind = $state('custom');          // custom | telegram
   let name = $state('');
@@ -23,8 +24,8 @@
   const botName = $derived(session.user?.telegram_bot_username || 'hubrise_bot');
 
   async function load() {
-    try { endpoints = await api.get('/api/apprise-endpoints'); }
-    catch (e) { toast(e.message, 'error'); }
+    try { loadError = ''; endpoints = await api.get('/api/apprise-endpoints'); }
+    catch (e) { loadError = e.message; toast(e.message, 'error'); }
     finally { loading = false; }
   }
   async function loadDeliveries() {
@@ -40,7 +41,8 @@
     load();
     loadDeliveries();
     const timer = setInterval(loadDeliveries, 15000);
-    return () => clearInterval(timer);
+    const endpointsTimer = setInterval(load, 60000);
+    return () => { clearInterval(timer); clearInterval(endpointsTimer); };
   });
 
   const describe = (e) => e.endpoint.startsWith('telegram-shared://')
@@ -129,6 +131,8 @@
   <h2 class="sec">Your endpoints</h2>
   {#if loading}
     <ul class="list" aria-hidden="true"><li class="sk"><i></i></li><li class="sk"><i></i></li></ul>
+  {:else if loadError && !endpoints.length}
+    <div class="empty"><div class="ico"><Icon name="alert" size={22} /></div><h3>Could not load endpoints</h3><p>{loadError}</p><button class="btn sm" onclick={load}>Retry</button></div>
   {:else if !endpoints.length}
     <div class="empty"><div class="ico"><Icon name="bell" size={22} /></div><h3>No endpoints yet</h3><p>Add one above, then use Test to confirm messages arrive.</p></div>
   {:else}

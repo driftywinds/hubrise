@@ -1,4 +1,5 @@
 <script>
+  import { onMount } from 'svelte';
   import { prefs, toast } from '../lib/store.svelte.js';
   import { api } from '../lib/api.js';
   import { ago, fullDate } from '../lib/time.js';
@@ -12,21 +13,39 @@
   let notes = $state('');
   let loaded = $state(false);
   let loading = $state(false);
+  let preBusy = $state(false);
+  let tick = $state(Date.now());
+  let notesTag = $state();
   let html = $derived(open && loaded ? renderMarkdown(notes) : '');
   let hasNotes = $derived(repo.has_notes ?? !!repo.latest_release_body);
   // svelte-ignore state_referenced_locally
   let pre = $state(repo.notify_pre_releases);   // local copy so the switch responds instantly
   $effect(() => { pre = repo.notify_pre_releases; });
+  $effect(() => {
+    if (notesTag === undefined) { notesTag = repo.latest_release; return; }
+    if (repo.latest_release !== notesTag) {
+      notesTag = repo.latest_release;
+      notes = '';
+      loaded = false;
+      open = false;
+    }
+  });
+  onMount(() => {
+    const timer = setInterval(() => (tick = Date.now()), 30000);
+    return () => clearInterval(timer);
+  });
 
   async function togglePre(v) {
+    preBusy = true;
     try { await api.put(`/api/repositories/${repo.id}/pre-releases`, { enabled: v }); onchange?.(repo.id, v); }
     catch (e) { pre = !v; toast(e.message, 'error'); }
+    finally { preBusy = false; }
   }
 
   async function toggleNotes() {
     if (open) { open = false; return; }
+    if (loading) return;
     open = true;
-    if (loaded || loading) return;
     loading = true;
     try {
       const detail = await api.get(`/api/repositories/${repo.id}`);
@@ -53,7 +72,7 @@
           <a href={repo.latest_release_url} target="_blank" rel="noopener noreferrer">Open release <Icon name="ext" size={12} /></a>
         {/if}
         <span class="chk-inline" title={fullDate(repo.last_checked, prefs.hour24)}>
-          {#if repo.latest_release_url}<span class="dot">•</span>{/if}Checked {ago(repo.last_checked)}
+          {#if repo.latest_release_url}<span class="dot">•</span>{/if}Checked {ago(repo.last_checked, tick)}
         </span>
         {#if repo.last_check_ok === false}
           <span class="checkfail" title={repo.last_error || 'The last check failed.'}>Check failed</span>
@@ -74,10 +93,10 @@
       {/if}
     </div>
 
-    <div class="chk" title={fullDate(repo.last_checked, prefs.hour24)}>{ago(repo.last_checked)}</div>
+    <div class="chk" title={fullDate(repo.last_checked, prefs.hour24)}>{ago(repo.last_checked, tick)}</div>
 
     <div class="acts">
-      <label class="pre"><Toggle bind:checked={pre} onchange={togglePre} label="Include pre-releases for {repoName(repo)}" /><span>Pre-releases</span></label>
+      <div class="pre"><Toggle bind:checked={pre} onchange={togglePre} disabled={preBusy} label="Include pre-releases for {repoName(repo)}" /><span>Pre-releases</span></div>
       <span class="slot">
         {#if hasNotes}
           <button class="btn sm" aria-expanded={open} onclick={toggleNotes}>

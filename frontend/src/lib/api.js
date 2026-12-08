@@ -14,14 +14,20 @@ async function request(method, url, body) {
   const headers = {};
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   if (method !== 'GET' && csrfToken) headers['X-CSRF-Token'] = csrfToken;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 20000);
   try {
     res = await fetch(url, {
       method,
       headers,
-      body: body !== undefined ? JSON.stringify(body) : undefined
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: controller.signal
     });
-  } catch {
+  } catch (err) {
+    if (err?.name === 'AbortError') throw new ApiError('The server took too long to respond.', 0);
     throw new ApiError('Cannot reach the server. Check your connection.', 0);
+  } finally {
+    clearTimeout(timeout);
   }
   let data = null;
   try { data = await res.json(); } catch { /* empty body */ }

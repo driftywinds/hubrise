@@ -12,7 +12,9 @@
   let tokens = $state([]);
   let users = $state([]);
   let loading = $state(true);
+  let loadError = $state('');
   let polling = $state(false);
+  let regsBusy = $state(false);
   let pollRuns = $state([]);
   let pollCurrent = $state(null);
 
@@ -25,10 +27,11 @@
 
   async function load() {
     try {
+      loadError = '';
       const c = await api.get('/api/admin/config');
       interval = c.polling_interval; regs = c.registrations_enabled; tokens = c.tokens;
       users = await api.get('/api/admin/users');
-    } catch (e) { toast(e.message, 'error'); }
+    } catch (e) { loadError = e.message; toast(e.message, 'error'); }
     finally { loading = false; }
   }
   async function loadPollStatus() {
@@ -59,8 +62,10 @@
     finally { polling = false; }
   }
   async function saveRegs(v) {
+    regsBusy = true;
     try { await api.post('/api/admin/config', { registrations_enabled: v }); toast(v ? 'Registration is open.' : 'Registration is closed.', 'success'); }
     catch (e) { regs = !v; toast(e.message, 'error'); }
+    finally { regsBusy = false; }
   }
 
   async function createUser(e) {
@@ -107,6 +112,7 @@
 <section>
   <h1 class="title">Admin</h1>
   <p class="lede">Instance-wide settings. Only administrators see this page.</p>
+  {#if loadError}<div class="loaderr" role="alert"><Icon name="alert" size={15} /> {loadError} <button class="btn sm" onclick={load}>Retry</button></div>{/if}
 
   <div class="stack">
     <div class="panel block">
@@ -132,7 +138,7 @@
     <div class="panel block">
       <div class="head row">
         <div><h2>Open registration</h2><p class="hint">When off, only administrators can create accounts.</p></div>
-        <Toggle bind:checked={regs} onchange={saveRegs} label="Allow new registrations" />
+        <Toggle bind:checked={regs} onchange={saveRegs} disabled={regsBusy} label="Allow new registrations" />
       </div>
     </div>
 
@@ -141,7 +147,7 @@
       <form class="uform" onsubmit={createUser}>
         <div class="field"><label for="nu">Username</label><input id="nu" class="input" bind:value={nu} autocomplete="off" required /></div>
         <div class="field"><label for="np">Password</label><input id="np" class="input" type="password" bind:value={np} autocomplete="new-password" minlength="8" required /></div>
-        <label class="chk"><Toggle bind:checked={na} label="Administrator" /><span>Administrator</span></label>
+        <div class="chk"><Toggle bind:checked={na} label="Administrator" /><span>Administrator</span></div>
         <button class="btn primary"><Icon name="plus" size={16} />Create user</button>
       </form>
       <ul class="list">
@@ -204,6 +210,7 @@
   .inline { display: flex; gap: 8px; align-items: end; flex-wrap: wrap; }
   .pollstate { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; color: var(--text-2); font-size: 12.5px; }
   .pollerror { color: var(--text); border-bottom: 1px dashed var(--text-3); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .loaderr { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border: 1.5px dashed var(--text); border-radius: var(--radius-sm); font-size: 13px; margin-bottom: 16px; }
   .grow { flex: 1; min-width: 160px; max-width: 240px; }
   .uform { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; align-items: end; }
   .uform .chk { display: flex; align-items: center; gap: 10px; font-size: 14px; height: 38px; }

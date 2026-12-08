@@ -13,18 +13,27 @@
   let error = $state('');
   let box = $state();
 
-  onMount(async () => {
-    try {
-      const data = await api.get(`/api/repositories/${repo.id}/routing`);
-      mode = data.mode || 'all';
-      selected = data.endpoint_ids || [];
-      available = data.available_endpoints || [];
-    } catch (e) {
-      error = e.message;
-    } finally {
-      loading = false;
-      queueMicrotask(() => box?.querySelector('input')?.focus());
-    }
+  onMount(() => {
+    const previous = document.activeElement;
+    const overflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    (async () => {
+      try {
+        const data = await api.get(`/api/repositories/${repo.id}/routing`);
+        mode = data.mode || 'all';
+        selected = data.endpoint_ids || [];
+        available = data.available_endpoints || [];
+      } catch (e) {
+        error = e.message;
+      } finally {
+        loading = false;
+        queueMicrotask(() => box?.querySelector('input')?.focus());
+      }
+    })();
+    return () => {
+      document.body.style.overflow = overflow;
+      previous?.focus?.();
+    };
   });
 
   const toggle = (id) => {
@@ -52,6 +61,12 @@
 
   function key(e) {
     if (e.key === 'Escape') onclose?.();
+    if (e.key !== 'Tab' || !box) return;
+    const nodes = [...box.querySelectorAll('button, input, [href]')].filter((el) => !el.disabled && el.offsetParent !== null);
+    if (!nodes.length) return;
+    const first = nodes[0], last = nodes[nodes.length - 1];
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
   }
 </script>
 

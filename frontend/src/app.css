@@ -9,7 +9,7 @@
   --line-strong: #c9c9c9;
   --text: #0a0a0a;
   --text-2: #4d4d4d;
-  --text-3: #808080;
+  --text-3: #6b6b6b;
   --ink: #0a0a0a;       /* solid fills: primary button, version tag */
   --on-ink: #fafafa;
   --shadow: 0 1px 0 rgba(0,0,0,.04), 0 12px 32px -12px rgba(0,0,0,.18);
@@ -31,7 +31,7 @@
   --line-strong: #3a3a3a;
   --text: #ededed;
   --text-2: #a8a8a8;
-  --text-3: #727272;
+  --text-3: #8c8c8c;
   --ink: #ededed;
   --on-ink: #0b0b0b;
   --shadow: 0 1px 0 rgba(255,255,255,.03), 0 16px 40px -12px rgba(0,0,0,.8);

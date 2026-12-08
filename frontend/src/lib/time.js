@@ -11,10 +11,10 @@ export function fullDate(iso, hour24) {
   return d.toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: !hour24 });
 }
 
-export function ago(iso) {
+export function ago(iso, now = Date.now()) {
   const d = parseUtc(iso);
   if (!d) return 'never';
-  const s = Math.max(0, (Date.now() - d.getTime()) / 1000);
+  const s = Math.max(0, (now - d.getTime()) / 1000);
   if (s < 45) return 'just now';
   const units = [['y', 31536000], ['mo', 2592000], ['d', 86400], ['h', 3600], ['m', 60]];
   for (const [u, n] of units) if (s >= n) return `${Math.floor(s / n)}${u} ago`;

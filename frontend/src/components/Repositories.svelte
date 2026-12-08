@@ -9,6 +9,7 @@
 
   let repos = $state([]);
   let loading = $state(true);
+  let error = $state('');
   let routingRepo = $state(null);
 
   // add form
@@ -23,12 +24,22 @@
   let asc = $state(false);
   let only = $state('all');
 
-  async function load() {
-    try { repos = await api.get('/api/repositories'); }
-    catch (e) { toast(e.message, 'error'); }
-    finally { loading = false; }
+  async function load(silent = false) {
+    try {
+      error = '';
+      repos = await api.get('/api/repositories');
+    } catch (e) {
+      error = e.message;
+      if (!silent) toast(e.message, 'error');
+    } finally {
+      loading = false;
+    }
   }
-  onMount(load);
+  onMount(() => {
+    load();
+    const timer = setInterval(() => load(true), 60000);
+    return () => clearInterval(timer);
+  });
 
   async function add(e) {
     e.preventDefault();
@@ -107,7 +118,7 @@
         <Icon name={asc ? 'arrowUp' : 'arrowDown'} size={16} />
       </button>
     </div>
-    {#if present.length > 1}
+    {#if present.length > 1 || only !== 'all'}
       <div class="chips" role="group" aria-label="Filter by platform">
         <button class="chip" class:on={only === 'all'} onclick={() => (only = 'all')}>All</button>
         {#each present as p}<button class="chip" class:on={only === p.id} onclick={() => (only = p.id)}>{p.label}</button>{/each}
@@ -117,6 +128,17 @@
 
   {#if loading}
     <ul class="list" aria-hidden="true">{#each [0,1,2] as i}<li class="sk"><span></span><i></i></li>{/each}</ul>
+  {:else if error && repos.length}
+    <div class="inlineerr" role="alert"><Icon name="alert" size={15} /> {error} <button class="btn sm" onclick={() => load()}>Retry</button></div>
+  {/if}
+  {#if !loading}
+  {#if error && !repos.length}
+    <div class="empty">
+      <div class="ico"><Icon name="alert" size={22} /></div>
+      <h2>Could not load repositories</h2>
+      <p>{error}</p>
+      <button class="btn sm" onclick={() => load()}>Retry</button>
+    </div>
   {:else if !repos.length}
     <div class="empty">
       <div class="ico"><Icon name="git" size={22} /></div>
@@ -124,7 +146,7 @@
       <p>Paste a repository URL above. Hubrise checks for new releases on a schedule and sends them to your notification endpoints.</p>
     </div>
   {:else if !shown.length}
-    <div class="empty small"><p>No repositories match “{q}”.</p><button class="btn sm" onclick={() => { q = ''; only = 'all'; }}>Clear filters</button></div>
+    <div class="empty small"><p>No repositories match {q ? `“${q}”` : `the ${only} filter`}.</p><button class="btn sm" onclick={() => { q = ''; only = 'all'; }}>Clear filters</button></div>
   {:else}
     <div class="colhead repo-cols" aria-hidden="true">
       <span>Repository</span><span>Latest version</span><span>Checked</span><span></span>
@@ -132,6 +154,7 @@
     <ul class="list">
       {#each shown as r (r.id)}<RepoRow repo={r} ondelete={remove} onchange={patch} onroute={(repo) => (routingRepo = repo)} />{/each}
     </ul>
+  {/if}
   {/if}
 
   {#if routingRepo}
@@ -161,6 +184,7 @@
   .search .input { padding-left: 36px; }
   .sort { width: 150px; flex-shrink: 0; }
   .chips { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
+  .inlineerr { display: flex; align-items: center; gap: 8px; padding: 9px 11px; margin: 8px 0; border: 1.5px dashed var(--text); border-radius: var(--radius-sm); font-size: 13px; }
   .chip { height: 28px; padding: 0 12px; border: 1px solid var(--line-strong); border-radius: 999px; background: none; color: var(--text-2); font-size: 13px; font-weight: 500; cursor: pointer; }
   .chip:hover { background: var(--hover); }
   .chip.on { background: var(--ink); color: var(--on-ink); border-color: var(--ink); }
