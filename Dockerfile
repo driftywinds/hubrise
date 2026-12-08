@@ -37,7 +37,7 @@ ENV PUID=1000
 ENV PGID=1000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/healthz', timeout=3).read()" || exit 1
+    CMD python -c "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:%s/healthz' % os.getenv('PORT', '5000'), timeout=3).read()" || exit 1
 
 STOPSIGNAL SIGTERM
 

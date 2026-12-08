@@ -122,7 +122,7 @@ Everything goes through [Apprise](https://github.com/caronc/apprise), so the sam
 - **Email** — `mailto://`
 - **Everything else** — webhooks, custom JSON and the rest of the [Apprise services](https://github.com/caronc/apprise/wiki)
 
-Add an endpoint under **Notifications**, give it a name, and press **Test** to confirm delivery before relying on it. Open the routing button on a repository row to choose **All endpoints**, **Selected endpoints**, or **No notifications** for that project.
+Add an endpoint under **Notifications**, give it a name, and press **Test** to confirm delivery before relying on it. Open the routing button on a repository row to choose **All endpoints**, **Selected endpoints**, or **No notifications** for that project, and optionally give that repository its own check interval.
 
 Recent deliveries shows queued, delivered and failed messages; failed deliveries can be retried after you fix the endpoint.
 
