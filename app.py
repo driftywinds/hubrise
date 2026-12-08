@@ -17,6 +17,13 @@ from functools import wraps
 from sqlalchemy import event, text
 from sqlalchemy.engine import Engine
 
+from secret_store import (
+    SecretStoreError,
+    build_store,
+    mask_endpoint,
+    mask_token,
+)
+
 # The Svelte UI is built into static files (see frontend/). In Docker they live in
 # /app/frontend_dist; for local dev run `npm run build` in frontend/ to create frontend/dist.
 _here = os.path.dirname(os.path.abspath(__file__))
@@ -88,6 +95,7 @@ def _load_secret_key():
 
 
 app.config['SECRET_KEY'] = _load_secret_key()
+secret_store = build_store(_database_directory())
 
 db = SQLAlchemy(app)
 
@@ -314,15 +322,41 @@ class PollRun(db.Model):
     error = db.Column(db.Text)
 
 # GitHub API Handler
+def _decrypt_token_record(record):
+    try:
+        return secret_store.decrypt(record.token)
+    except SecretStoreError as exc:
+        print(f"Skipping unreadable {record.platform} token #{record.id}: {exc}")
+        return None
+
+
+def _safe_mask_endpoint(value):
+    try:
+        return mask_endpoint(secret_store.decrypt(value))
+    except SecretStoreError:
+        return 'unreadable secret'
+
+
+def _find_token_record(plaintext, platform=None):
+    """Find an encrypted token row without ever storing the plaintext in the DB."""
+    query = PlatformToken.query
+    if platform:
+        query = query.filter_by(platform=platform)
+    for record in query.all():
+        if _decrypt_token_record(record) == plaintext:
+            return record
+    return None
+
+
 class GitHubAPI:
     def __init__(self):
         self.current_token_index = 0
-    
+
     def get_token(self):
         tokens = PlatformToken.query.filter_by(platform='github').all()
         if not tokens:
             return None
-        
+
         # Find token with available rate limit
         now = _utcnow_naive()
         for i in range(len(tokens)):
@@ -331,9 +365,10 @@ class GitHubAPI:
             reset_at = _as_naive_utc(token.rate_limit_reset)
             if (token.rate_limit_remaining or 0) > 0 or (reset_at and reset_at < now):
                 self.current_token_index = idx
-                return token.token
-        
+                return _decrypt_token_record(token)
+
         return None
+
     
     def get_latest_release(self, owner, repo, include_prereleases=False):
         if include_prereleases:
@@ -418,7 +453,7 @@ class GitHubAPI:
             remaining = resp.headers.get('X-RateLimit-Remaining')
             reset = resp.headers.get('X-RateLimit-Reset')
             if remaining:
-                token_obj = PlatformToken.query.filter_by(token=token).first()
+                token_obj = _find_token_record(token)
                 if token_obj:
                     try:
                         token_obj.rate_limit_remaining = max(0, int(remaining))
@@ -468,7 +503,7 @@ class GitLabAPI:
             reset_at = _as_naive_utc(token.rate_limit_reset)
             if (token.rate_limit_remaining or 0) > 0 or (reset_at and reset_at < now):
                 self.current_token_index = idx
-                return token.token
+                return _decrypt_token_record(token)
 
         return None
 
@@ -486,7 +521,7 @@ class GitLabAPI:
             remaining = resp.headers.get('RateLimit-Remaining')
             reset = resp.headers.get('RateLimit-Reset')
             if remaining:
-                token_obj = PlatformToken.query.filter_by(token=token).first()
+                token_obj = _find_token_record(token, platform='gitlab')
                 if token_obj:
                     try:
                         token_obj.rate_limit_remaining = max(0, int(remaining))
@@ -698,7 +733,7 @@ class GiteaCompatibleAPI:
             reset_at = _as_naive_utc(token.rate_limit_reset)
             if (token.rate_limit_remaining or 0) > 0 or (reset_at and reset_at < now):
                 self.current_token_index = idx
-                return token.token
+                return _decrypt_token_record(token)
 
         return None
 
@@ -721,7 +756,7 @@ class GiteaCompatibleAPI:
             remaining = resp.headers.get('X-RateLimit-Remaining')
             reset = resp.headers.get('X-RateLimit-Reset')
             if remaining:
-                token_obj = PlatformToken.query.filter_by(token=token).first()
+                token_obj = _find_token_record(token)
                 if token_obj:
                     try:
                         token_obj.rate_limit_remaining = max(0, int(remaining))
@@ -973,9 +1008,16 @@ class MonitoringService:
     
     def _resolve_endpoint(self, endpoint_str):
         """
-        Resolves internal protocol schemas to actual Apprise URLs.
+        Decrypt and resolve internal protocol schemas to actual Apprise URLs.
         Handles 'telegram-shared://chat_id' -> 'tgram://token/chat_id'
         """
+        try:
+            endpoint_str = secret_store.decrypt(endpoint_str)
+        except SecretStoreError as exc:
+            print(f"Cannot resolve notification endpoint: {exc}")
+            return None
+        if not endpoint_str:
+            return None
         if endpoint_str.startswith('telegram-shared://'):
             chat_id = endpoint_str.split('telegram-shared://')[1]
             token = app.config.get('TELEGRAM_BOT_TOKEN')
@@ -1468,9 +1510,10 @@ def apprise_endpoints():
         endpoints = AppriseEndpoint.query.filter_by(user_id=session['user_id']).all()
         return jsonify([{
             'id': e.id,
-            'endpoint': e.endpoint,
+            'endpoint': _safe_mask_endpoint(e.endpoint),
+            'endpoint_masked': _safe_mask_endpoint(e.endpoint),
             'name': e.name,
-            'added_at': e.added_at.isoformat()
+            'added_at': e.added_at.isoformat() if e.added_at else None
         } for e in endpoints])
     
     elif request.method == 'POST':
@@ -1489,8 +1532,8 @@ def apprise_endpoints():
         
         apprise_ep = AppriseEndpoint(
             user_id=session['user_id'],
-            endpoint=endpoint,
-            name=name or endpoint
+            endpoint=secret_store.encrypt(endpoint),
+            name=name or f'{urllib.parse.urlparse(endpoint).scheme or "apprise"} endpoint'
         )
         db.session.add(apprise_ep)
         db.session.commit()
@@ -1552,7 +1595,7 @@ def admin_config():
             'registrations_enabled': reg_enabled.value == 'true' if reg_enabled else True,
             'tokens': [{
                 'id': t.id,
-                'token': t.token[:8] + '...',
+                'token': mask_token(_decrypt_token_record(t)),
                 'platform': t.platform,
                 'label': t.label,
                 'instance_url': t.instance_url,
@@ -1658,7 +1701,7 @@ def admin_tokens():
             # Allow adding even if validation fails (network issue)
 
         platform_token = PlatformToken(
-            token=token,
+            token=secret_store.encrypt(token),
             platform=platform,
             label=label or f"{platform.title()} Token",
             instance_url=instance_url_val
@@ -2048,6 +2091,19 @@ def init_database():
             db.session.add(Config(key='polling_interval', value='60'))
         if not Config.query.filter_by(key='registrations_enabled').first():
             db.session.add(Config(key='registrations_enabled', value='true'))
+
+        # Encrypt any secrets left by older versions. Encryption is idempotent.
+        encrypted = False
+        for endpoint in AppriseEndpoint.query.all():
+            if endpoint.endpoint and not secret_store.is_encrypted(endpoint.endpoint):
+                endpoint.endpoint = secret_store.encrypt(endpoint.endpoint)
+                encrypted = True
+        for token in PlatformToken.query.all():
+            if token.token and not secret_store.is_encrypted(token.token):
+                token.token = secret_store.encrypt(token.token)
+                encrypted = True
+        if encrypted:
+            print('Migrated stored notification endpoints and platform tokens to encrypted storage.')
         db.session.commit()
 
 
