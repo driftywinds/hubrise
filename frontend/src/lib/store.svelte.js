@@ -1,4 +1,4 @@
-import { api, setUnauthorizedHandler } from './api.js';
+import { api, setUnauthorizedHandler, setCsrfToken } from './api.js';
 
 /* ── Session ── */
 export const session = $state({
@@ -12,19 +12,37 @@ export async function boot() {
     const r = await fetch('/api/config/registrations-enabled');
     session.registrationsOpen = (await r.json()).enabled;
   } catch { /* keep default */ }
-  try { session.user = await api.get('/api/user'); } catch { session.user = null; }
+  try {
+    const me = await api.get('/api/user');
+    setCsrfToken(me.csrf_token);
+    const { csrf_token, ...user } = me;
+    session.user = user;
+    if (user.theme && ['light', 'dark', 'system'].includes(user.theme)) {
+      prefs.theme = user.theme;
+      write('hubrise-theme', user.theme);
+    }
+    if (typeof user.hour24 === 'boolean') {
+      prefs.hour24 = user.hour24;
+      write('use24HourTime', String(user.hour24));
+    }
+    applyTheme();
+  } catch { session.user = null; }
   session.ready = true;
 }
 
 export async function signIn(username, password) {
   await api.post('/api/login', { username, password });
-  session.user = await api.get('/api/user');
+  const me = await api.get('/api/user');
+  setCsrfToken(me.csrf_token);
+  const { csrf_token, ...user } = me;
+  session.user = user;
 }
 export async function signOut() {
   try { await api.post('/api/logout'); } catch { /* ignore */ }
+  setCsrfToken('');
   session.user = null;
 }
-setUnauthorizedHandler(() => { session.user = null; });
+setUnauthorizedHandler(() => { setCsrfToken(''); session.user = null; });
 
 /* ── Preferences ── */
 const read = (k, d) => { try { return localStorage.getItem(k) ?? d; } catch { return d; } };
@@ -42,9 +60,14 @@ export function applyTheme() {
 }
 mq?.addEventListener?.('change', applyTheme);
 
-export function setTheme(t) { prefs.theme = t; write('hubrise-theme', t); applyTheme(); }
-export function cycleTheme() { setTheme({ light: 'dark', dark: 'system', system: 'light' }[prefs.theme]); }
-export function setHour24(v) { prefs.hour24 = v; write('use24HourTime', String(v)); }
+export function setTheme(t) { prefs.theme = t; write('hubrise-theme', t); applyTheme(); persist({ theme: t }); }
+export function cycleTheme() { setTheme({ light: 'dark', dark: 'system', system: 'light' }[prefs.theme] || 'system'); }
+export function setHour24(v) { prefs.hour24 = v; write('use24HourTime', String(v)); persist({ hour24: v }); }
+
+function persist(payload) {
+  if (!session.user) return;
+  api.put('/api/me/preferences', payload).catch(() => { /* local preference still applies */ });
+}
 
 /* ── Toasts ── */
 export const toasts = $state([]);

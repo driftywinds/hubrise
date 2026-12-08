@@ -43,7 +43,8 @@
       </div>
       <div class="field">
         <label for="p">Password</label>
-        <input id="p" class="input" type="password" bind:value={password} autocomplete={mode === 'login' ? 'current-password' : 'new-password'} required />
+        <input id="p" class="input" type="password" bind:value={password} autocomplete={mode === 'login' ? 'current-password' : 'new-password'} minlength={mode === 'register' ? 8 : undefined} required />
+        {#if mode === 'register'}<span class="hint">At least 8 characters.</span>{/if}
       </div>
       <button class="btn primary submit" disabled={busy}>
         {busy ? 'Please wait…' : mode === 'login' ? 'Sign in' : 'Create account'}

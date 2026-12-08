@@ -140,7 +140,7 @@
       <div class="head"><h2>Users</h2><p class="hint">{users.length} {users.length === 1 ? 'account' : 'accounts'} on this instance.</p></div>
       <form class="uform" onsubmit={createUser}>
         <div class="field"><label for="nu">Username</label><input id="nu" class="input" bind:value={nu} autocomplete="off" required /></div>
-        <div class="field"><label for="np">Password</label><input id="np" class="input" type="password" bind:value={np} autocomplete="new-password" required /></div>
+        <div class="field"><label for="np">Password</label><input id="np" class="input" type="password" bind:value={np} autocomplete="new-password" minlength="8" required /></div>
         <label class="chk"><Toggle bind:checked={na} label="Administrator" /><span>Administrator</span></label>
         <button class="btn primary"><Icon name="plus" size={16} />Create user</button>
       </form>

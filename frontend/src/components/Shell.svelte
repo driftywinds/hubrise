@@ -1,11 +1,31 @@
 <script>
   import { session, signOut, prefs, setTheme, setHour24, cycleTheme } from '../lib/store.svelte.js';
+  import { api } from '../lib/api.js';
   import Icon from './Icon.svelte';
   import BrandLogo from './BrandLogo.svelte';
   import Toggle from './Toggle.svelte';
   import Repositories from './Repositories.svelte';
   import Endpoints from './Endpoints.svelte';
   import Admin from './Admin.svelte';
+
+  let currentPassword = $state('');
+  let newPassword = $state('');
+  let confirmPassword = $state('');
+  let passwordBusy = $state(false);
+  let passwordError = $state('');
+  let passwordDone = $state('');
+
+  async function changePassword(e) {
+    e.preventDefault();
+    passwordError = ''; passwordDone = '';
+    if (newPassword !== confirmPassword) { passwordError = 'The new passwords do not match.'; return; }
+    passwordBusy = true;
+    try {
+      const data = await api.put('/api/me/password', { current_password: currentPassword, new_password: newPassword });
+      passwordDone = data.message; currentPassword = newPassword = confirmPassword = '';
+    } catch (err) { passwordError = err.message; }
+    finally { passwordBusy = false; }
+  }
 
   const views = $derived([
     { id: 'repos', label: 'Repositories', icon: 'box' },
@@ -63,7 +83,7 @@
       {:else}
         <section class="acct">
           <h1 class="title">Account</h1>
-          <p class="lede">Signed in as <strong>{session.user?.username}</strong>. These preferences are saved in this browser.</p>
+          <p class="lede">Signed in as <strong>{session.user?.username}</strong>. Preferences follow your account across browsers.</p>
 
           <div class="panel group">
             <div class="row">
@@ -79,6 +99,19 @@
               <Toggle checked={prefs.hour24} onchange={setHour24} label="Use 24-hour time" />
             </div>
           </div>
+
+          <form class="panel group pw" onsubmit={changePassword}>
+            <div class="rt">Change password</div>
+            <p class="hint">Changing it signs out every other browser session.</p>
+            {#if passwordError}<div class="err" role="alert"><Icon name="alert" size={15} /> {passwordError}</div>{/if}
+            {#if passwordDone}<div class="ok" role="status"><Icon name="check" size={15} /> {passwordDone}</div>{/if}
+            <div class="pwgrid">
+              <div class="field"><label for="cpw">Current password</label><input id="cpw" class="input" type="password" autocomplete="current-password" bind:value={currentPassword} required /></div>
+              <div class="field"><label for="npw">New password</label><input id="npw" class="input" type="password" autocomplete="new-password" bind:value={newPassword} minlength="8" required /></div>
+              <div class="field"><label for="npw2">Confirm new password</label><input id="npw2" class="input" type="password" autocomplete="new-password" bind:value={confirmPassword} minlength="8" required /></div>
+            </div>
+            <div><button class="btn" disabled={passwordBusy}>{passwordBusy ? 'Saving…' : 'Update password'}</button></div>
+          </form>
 
           <button class="btn danger so" onclick={signOut}><Icon name="out" size={15} /> Sign out</button>
         </section>
@@ -130,6 +163,10 @@
   .seg { display: inline-flex; padding: 3px; border-radius: var(--radius); background: var(--sunken); border: 1px solid var(--line); }
   .seg button { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border: 0; border-radius: 5px; background: none; color: var(--text-2); font-size: 13px; font-weight: 500; cursor: pointer; }
   .seg button.on { background: var(--surface); color: var(--text); box-shadow: 0 0 0 1px var(--line-strong); }
+  .pw { padding: 18px; gap: 12px; margin-top: 16px; }
+  .pwgrid { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; }
+  .err, .ok { display: flex; gap: 7px; align-items: center; padding: 9px 11px; border: 1.5px solid var(--text); border-radius: var(--radius-sm); font-size: 13px; }
+  .ok { border-style: dashed; }
   .so { margin-top: 20px; }
 
   .tabbar, .themebtn { display: none; }
@@ -145,5 +182,6 @@
     .tabbar button { display: grid; justify-items: center; gap: 3px; padding: 9px 0 8px; border: 0; background: none; color: var(--text-3); font-size: 11px; font-weight: 500; cursor: pointer; }
     .tabbar button.active { color: var(--text); }
     .row { flex-wrap: wrap; }
+    .pwgrid { grid-template-columns: 1fr; }
   }
 </style>

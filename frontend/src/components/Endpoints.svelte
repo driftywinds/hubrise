@@ -1,6 +1,7 @@
 <script>
   import { onMount } from 'svelte';
   import { session, toast, ask } from '../lib/store.svelte.js';
+  import { prefs } from '../lib/store.svelte.js';
   import { api } from '../lib/api.js';
   import { fullDate } from '../lib/time.js';
   import Icon from './Icon.svelte';
@@ -19,6 +20,7 @@
   let testing = $state(null);
 
   const tg = $derived(session.user?.telegram_bot_configured);
+  const botName = $derived(session.user?.telegram_bot_username || 'hubrise_bot');
 
   async function load() {
     try { endpoints = await api.get('/api/apprise-endpoints'); }
@@ -118,7 +120,7 @@
       <div class="field">
         <label for="ec">Telegram chat ID</label>
         <input id="ec" class="input mono" bind:value={chatId} placeholder="123456789" inputmode="numeric" />
-        <span class="hint">Send /start to <a href="https://t.me/hubrise_bot" target="_blank" rel="noopener">@hubrise_bot</a> first. Don’t know your ID? Ask <a href="https://t.me/userinfobot" target="_blank" rel="noopener">@userinfobot</a>.</span>
+        <span class="hint">Send /start to <a href={`https://t.me/${botName}`} target="_blank" rel="noopener">@{botName}</a> first. Don’t know your ID? Ask <a href="https://t.me/userinfobot" target="_blank" rel="noopener">@userinfobot</a>.</span>
       </div>
     {/if}
     <div><button class="btn primary" disabled={saving}><Icon name="plus" size={16} />{saving ? 'Adding…' : 'Add endpoint'}</button></div>
@@ -161,7 +163,7 @@
         <li>
           <div class="dinfo">
             <div class="dtop"><strong>{d.repo_name}</strong>{#if d.release_tag}<span class="tag">{d.release_tag}</span>{/if}<span class="dstatus {d.status}">{statusLabel(d.status)}</span></div>
-            <div class="det">{d.endpoint_name || 'Deleted endpoint'}{#if d.attempts} · {d.attempts} attempt{d.attempts === 1 ? '' : 's'}{/if} · {fullDate(d.sent_at || d.created_at, false)}</div>
+            <div class="det">{d.endpoint_name || 'Deleted endpoint'}{#if d.attempts} · {d.attempts} attempt{d.attempts === 1 ? '' : 's'}{/if} · {fullDate(d.sent_at || d.created_at, prefs.hour24)}</div>
             {#if d.last_error}<div class="derr" title={d.last_error}>{d.last_error}</div>{/if}
           </div>
           {#if d.status === 'failed'}

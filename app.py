@@ -4,6 +4,7 @@ from werkzeug.security import generate_password_hash, check_password_hash
 from datetime import datetime, timezone, timedelta
 import ipaddress
 import hashlib
+import hmac
 import secrets
 import socket
 import threading
@@ -17,6 +18,8 @@ from functools import wraps
 
 from sqlalchemy import event, text
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import IntegrityError
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 from secret_store import (
     SecretStoreError,
@@ -39,9 +42,13 @@ app = Flask(__name__, static_folder=UI_DIR, static_url_path='')
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE='Lax',
+    SESSION_COOKIE_NAME='hubrise_session',
     SESSION_COOKIE_SECURE=os.getenv('COOKIE_SECURE', '').lower() in ('1', 'true', 'yes', 'on'),
+    PERMANENT_SESSION_LIFETIME=timedelta(days=30),
     MAX_CONTENT_LENGTH=int(os.getenv('MAX_CONTENT_LENGTH', str(1024 * 1024))),
 )
+if os.getenv('TRUST_PROXY', '').lower() in ('1', 'true', 'yes', 'on'):
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
 # Configuration
 # Support environment variable for database path
@@ -53,6 +60,7 @@ app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 
 # Shared Telegram Bot Configuration
 app.config['TELEGRAM_BOT_TOKEN'] = os.getenv('TELEGRAM_BOT_TOKEN')
+app.config['TELEGRAM_BOT_USERNAME'] = (os.getenv('TELEGRAM_BOT_USERNAME') or 'hubrise_bot').lstrip('@')
 
 # Keep sessions valid across restarts: use an explicit key when provided, otherwise persist
 # a generated key next to the SQLite database (which is usually a mounted volume).
@@ -83,7 +91,13 @@ def _load_secret_key():
                 return saved
         key = secrets.token_hex(32)
         os.makedirs(directory, exist_ok=True)
-        with open(path, 'w', encoding='utf-8') as fh:
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            with open(path, 'r', encoding='utf-8') as fh:
+                saved = fh.read().strip()
+            return saved or secrets.token_hex(32)
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
             fh.write(key)
         try:
             os.chmod(path, 0o600)
@@ -155,6 +169,104 @@ def _json_dict():
     """Return a JSON object body, or None for missing/null/array/invalid bodies."""
     data = request.get_json(silent=True)
     return data if isinstance(data, dict) else None
+
+
+_USERNAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{2,79}$')
+_RATE_LOCK = threading.Lock()
+_RATE_EVENTS = {}
+
+
+def _rate_limited(action, limit, window_seconds, key=None):
+    """Small per-process limiter for unauthenticated/expensive actions."""
+    now = time.monotonic()
+    key = (action, key or request.remote_addr or 'unknown')
+    with _RATE_LOCK:
+        events = [stamp for stamp in _RATE_EVENTS.get(key, []) if stamp > now - window_seconds]
+        if len(events) >= limit:
+            _RATE_EVENTS[key] = events
+            return True
+        events.append(now)
+        _RATE_EVENTS[key] = events
+        if len(_RATE_EVENTS) > 5000:
+            cutoff = now - max(window_seconds, 60)
+            survivors = {k: v for k, v in _RATE_EVENTS.items() if any(stamp > cutoff for stamp in v)}
+            _RATE_EVENTS.clear()
+            _RATE_EVENTS.update(survivors)
+        return False
+
+
+def _password_error(password):
+    if not isinstance(password, str) or not password:
+        return 'Password is required'
+    if len(password) < 8:
+        return 'Password must be at least 8 characters'
+    if len(password) > 256:
+        return 'Password must be 256 characters or fewer'
+    return None
+
+
+def _issue_session(user):
+    session.clear()
+    session.permanent = True
+    session['user_id'] = user.id
+    session['sv'] = user.session_version or 0
+    session['csrf_token'] = secrets.token_urlsafe(32)
+
+
+@app.before_request
+def _csrf_protect():
+    if request.method not in ('POST', 'PUT', 'PATCH', 'DELETE'):
+        return None
+    if not request.path.startswith('/api/'):
+        return None
+    if request.path in ('/api/login', '/api/register', '/api/logout'):
+        return None
+    if not session.get('user_id'):
+        return None
+    expected = session.get('csrf_token')
+    supplied = request.headers.get('X-CSRF-Token', '')
+    if not expected or not supplied or not hmac.compare_digest(expected, supplied):
+        return jsonify({'error': 'Invalid or missing CSRF token'}), 403
+    return None
+
+
+@app.after_request
+def _security_headers(response):
+    response.headers.setdefault('X-Content-Type-Options', 'nosniff')
+    response.headers.setdefault('X-Frame-Options', 'DENY')
+    response.headers.setdefault('Referrer-Policy', 'same-origin')
+    response.headers.setdefault('Permissions-Policy', 'camera=(), microphone=(), geolocation=()')
+    response.headers.setdefault(
+        'Content-Security-Policy',
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: https:; font-src 'self'; connect-src 'self'; "
+        "frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'",
+    )
+    if app.config.get('SESSION_COOKIE_SECURE'):
+        response.headers.setdefault('Strict-Transport-Security', 'max-age=31536000; includeSubDomains')
+    if request.path.startswith('/api/') or request.path == '/':
+        response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
+@app.errorhandler(413)
+def request_too_large(_error):
+    return jsonify({'error': 'Request body is too large'}), 413
+
+
+@app.errorhandler(404)
+def not_found(_error):
+    if request.path.startswith('/api/'):
+        return jsonify({'error': 'Not found'}), 404
+    return _error
+
+
+@app.errorhandler(500)
+def server_error(_error):
+    db.session.rollback()
+    if request.path.startswith('/api/'):
+        return jsonify({'error': 'Internal server error'}), 500
+    return 'Internal server error', 500
 
 
 def _host_is_safe(host):
@@ -1395,6 +1507,7 @@ _LOGIN_WINDOW_SECONDS = 15 * 60
 _LOGIN_MAX_ATTEMPTS = 10
 _login_failures = {}
 _login_lock = threading.Lock()
+_registration_lock = threading.Lock()
 
 
 def _login_key():
@@ -1438,6 +1551,10 @@ def _current_user():
     user = db.session.get(User, user_id)
     if not user:
         session.clear()
+        return None
+    if session.get('sv') != (user.session_version or 0):
+        session.clear()
+        return None
     return user
 
 
@@ -1493,6 +1610,8 @@ def index():
 
 @app.route('/api/register', methods=['POST'])
 def register():
+    if _rate_limited('register', 5, 3600):
+        return jsonify({'error': 'Too many registration attempts. Try again later.'}), 429
     data = _json_dict()
     if data is None:
         return jsonify({'error': 'Invalid JSON body'}), 400
@@ -1500,80 +1619,130 @@ def register():
     password = data.get('password')
     username = username.strip() if isinstance(username, str) else ''
     password = password if isinstance(password, str) else ''
-    
-    if not username or not password:
-        return jsonify({'error': 'Username and password required'}), 400
-    if len(username) > 80:
-        return jsonify({'error': 'Username must be 80 characters or fewer'}), 400
-    
-    # Check if registrations are disabled
+
+    if not _USERNAME_RE.match(username):
+        return jsonify({'error': 'Username must be 3–80 characters using letters, numbers, dot, dash, or underscore'}), 400
+    password_error = _password_error(password)
+    if password_error:
+        return jsonify({'error': password_error}), 400
+
     reg_config = Config.query.filter_by(key='registrations_enabled').first()
     if reg_config and reg_config.value == 'false':
         return jsonify({'error': 'Registrations are disabled. Contact an administrator.'}), 403
-    
-    if User.query.filter_by(username=username).first():
-        return jsonify({'error': 'Username already exists'}), 400
-    
-    # First user is admin
-    is_admin = User.query.count() == 0
-    
-    user = User(
-        username=username,
-        password=generate_password_hash(password),
-        is_admin=is_admin
-    )
-    db.session.add(user)
-    db.session.commit()
-    
+
+    with _registration_lock:
+        if User.query.filter(db.func.lower(User.username) == username.lower()).first():
+            return jsonify({'error': 'Username already exists'}), 400
+        is_admin = User.query.count() == 0
+        user = User(
+            username=username,
+            password=generate_password_hash(password),
+            is_admin=is_admin,
+        )
+        db.session.add(user)
+        try:
+            db.session.commit()
+        except IntegrityError:
+            db.session.rollback()
+            return jsonify({'error': 'Username already exists'}), 400
+
     return jsonify({'message': 'User created successfully', 'is_admin': is_admin}), 201
+
 
 @app.route('/api/login', methods=['POST'])
 def login():
+    if _rate_limited('login_attempt', 30, 300):
+        return jsonify({'error': 'Too many login attempts. Try again in a few minutes.'}), 429
     data = _json_dict()
     if data is None:
         return jsonify({'error': 'Invalid JSON body'}), 400
-    username = data.get('username') if isinstance(data.get('username'), str) else ''
+    username = data.get('username').strip() if isinstance(data.get('username'), str) else ''
     password = data.get('password') if isinstance(data.get('password'), str) else ''
     key = _login_key()
 
     if _login_is_blocked(key):
         return jsonify({'error': 'Too many login attempts. Try again in a few minutes.'}), 429
-    
+
     user = User.query.filter_by(username=username).first()
-    
+    if not user and username:
+        user = User.query.filter(db.func.lower(User.username) == username.lower()).first()
+
     if user and check_password_hash(user.password, password):
         _clear_login_failures(key)
-        session.clear()
-        session['user_id'] = user.id
-        session['username'] = user.username
-        session['is_admin'] = user.is_admin
+        _issue_session(user)
         return jsonify({
             'message': 'Login successful',
             'username': user.username,
-            'is_admin': user.is_admin
+            'is_admin': user.is_admin,
+            'csrf_token': session['csrf_token'],
         })
-    
+
     _record_login_failure(key)
     return jsonify({'error': 'Invalid credentials'}), 401
+
 
 @app.route('/api/logout', methods=['POST'])
 def logout():
     session.clear()
     return jsonify({'message': 'Logged out'})
 
+
 @app.route('/api/user', methods=['GET'])
 @login_required
 def get_user():
     user = g.user
-    
-    # Check if shared telegram bot is configured on server
-    telegram_configured = bool(app.config.get('TELEGRAM_BOT_TOKEN'))
-    
+    if not session.get('csrf_token'):
+        session['csrf_token'] = secrets.token_urlsafe(32)
     return jsonify({
         'username': user.username,
         'is_admin': user.is_admin,
-        'telegram_bot_configured': telegram_configured
+        'telegram_bot_configured': bool(app.config.get('TELEGRAM_BOT_TOKEN')),
+        'telegram_bot_username': app.config.get('TELEGRAM_BOT_USERNAME') or 'hubrise_bot',
+        'theme': user.theme or 'system',
+        'hour24': bool(user.hour24),
+        'csrf_token': session['csrf_token'],
     })
+
+
+@app.route('/api/me/password', methods=['PUT'])
+@login_required
+def change_own_password():
+    if _rate_limited('password_change', 5, 3600, key=str(g.user.id)):
+        return jsonify({'error': 'Too many password changes. Try again later.'}), 429
+    data = _json_dict()
+    if data is None:
+        return jsonify({'error': 'Invalid JSON body'}), 400
+    current = data.get('current_password') if isinstance(data.get('current_password'), str) else ''
+    new = data.get('new_password') if isinstance(data.get('new_password'), str) else ''
+    if not check_password_hash(g.user.password, current):
+        return jsonify({'error': 'Current password is incorrect'}), 400
+    error = _password_error(new)
+    if error:
+        return jsonify({'error': error}), 400
+    g.user.password = generate_password_hash(new)
+    g.user.session_version = (g.user.session_version or 0) + 1
+    db.session.commit()
+    session['sv'] = g.user.session_version
+    return jsonify({'message': 'Password changed. Other sessions have been signed out.'})
+
+
+@app.route('/api/me/preferences', methods=['PUT'])
+@login_required
+def update_preferences():
+    data = _json_dict()
+    if data is None:
+        return jsonify({'error': 'Invalid JSON body'}), 400
+    if 'theme' in data:
+        if data['theme'] not in ('light', 'dark', 'system'):
+            return jsonify({'error': 'theme must be light, dark, or system'}), 400
+        g.user.theme = data['theme']
+    if 'hour24' in data:
+        if not isinstance(data['hour24'], bool):
+            return jsonify({'error': 'hour24 must be true or false'}), 400
+        g.user.hour24 = data['hour24']
+    db.session.commit()
+    return jsonify({'message': 'Preferences updated', 'theme': g.user.theme, 'hour24': bool(g.user.hour24)})
+
 
 @app.route('/api/repositories', methods=['GET', 'POST'])
 @login_required
@@ -1602,6 +1771,8 @@ def repositories():
         } for r in repos])
     
     elif request.method == 'POST':
+        if _rate_limited('repo_add', 20, 60, key=str(g.user.id)):
+            return jsonify({'error': 'Too many repository additions. Try again shortly.'}), 429
         data = _json_dict()
         if data is None:
             return jsonify({'error': 'Invalid JSON body'}), 400
@@ -1884,6 +2055,8 @@ def delete_apprise_endpoint(endpoint_id):
 @app.route('/api/apprise-endpoints/<int:endpoint_id>/test', methods=['POST'])
 @login_required
 def test_apprise_endpoint(endpoint_id):
+    if _rate_limited('endpoint_test', 10, 60, key=str(g.user.id)):
+        return jsonify({'error': 'Too many test notifications. Try again in a minute.'}), 429
     endpoint = AppriseEndpoint.query.filter_by(id=endpoint_id, user_id=session['user_id']).first()
     if not endpoint:
         return jsonify({'error': 'Endpoint not found'}), 404
@@ -1970,6 +2143,8 @@ def admin_config():
 @admin_required
 def admin_tokens():
     if request.method == 'POST':
+        if _rate_limited('admin_token_add', 20, 3600, key=str(g.user.id)):
+            return jsonify({'error': 'Too many token additions. Try again later.'}), 429
         data = _json_dict()
         if data is None:
             return jsonify({'error': 'Invalid JSON body'}), 400
@@ -2077,6 +2252,8 @@ def poll_status():
 @admin_required
 def poll_now():
     """Trigger an immediate background poll of all repositories."""
+    if _rate_limited('poll_now', 6, 60, key=str(g.user.id)):
+        return jsonify({'error': 'Too many manual polls. Try again in a minute.'}), 429
     started = monitor_service.trigger_poll()
     if started:
         return jsonify({'message': 'Poll started in the background'}), 202
@@ -2251,12 +2428,14 @@ def admin_users():
             'id': u.id,
             'username': u.username,
             'is_admin': u.is_admin,
-            'created_at': u.created_at.isoformat(),
+            'created_at': u.created_at.isoformat() if u.created_at else None,
             'repo_count': len(u.repositories),
             'endpoint_count': len(u.apprise_endpoints)
         } for u in users])
     
     elif request.method == 'POST':
+        if _rate_limited('admin_user_create', 20, 3600, key=str(g.user.id)):
+            return jsonify({'error': 'Too many user creations. Try again later.'}), 429
         data = _json_dict()
         if data is None:
             return jsonify({'error': 'Invalid JSON body'}), 400
@@ -2265,25 +2444,30 @@ def admin_users():
         is_admin = data.get('is_admin', False)
         username = username.strip() if isinstance(username, str) else ''
         password = password if isinstance(password, str) else ''
-        
-        if not username or not password:
-            return jsonify({'error': 'Username and password required'}), 400
-        if len(username) > 80:
-            return jsonify({'error': 'Username must be 80 characters or fewer'}), 400
+
+        if not _USERNAME_RE.match(username):
+            return jsonify({'error': 'Username must be 3–80 characters using letters, numbers, dot, dash, or underscore'}), 400
+        password_error = _password_error(password)
+        if password_error:
+            return jsonify({'error': password_error}), 400
         if not isinstance(is_admin, bool):
             return jsonify({'error': 'is_admin must be true or false'}), 400
-        
-        if User.query.filter_by(username=username).first():
+
+        if User.query.filter(db.func.lower(User.username) == username.lower()).first():
             return jsonify({'error': 'Username already exists'}), 400
-        
+
         user = User(
             username=username,
             password=generate_password_hash(password),
             is_admin=is_admin
         )
         db.session.add(user)
-        db.session.commit()
-        
+        try:
+            db.session.commit()
+        except IntegrityError:
+            db.session.rollback()
+            return jsonify({'error': 'Username already exists'}), 400
+
         return jsonify({'message': 'User created', 'id': user.id}), 201
 
 @app.route('/api/admin/users/<int:user_id>', methods=['PUT', 'DELETE'])
@@ -2301,35 +2485,49 @@ def admin_user_manage(user_id):
             return jsonify({'error': 'is_admin must be true or false'}), 400
         if 'password' in data and data['password'] is not None and not isinstance(data['password'], str):
             return jsonify({'error': 'Password must be a string'}), 400
-        
-        # Prevent removing the last admin
-        if 'is_admin' in data and not data['is_admin']:
-            admin_count = User.query.filter_by(is_admin=True).count()
-            if admin_count == 1 and user.is_admin:
-                return jsonify({'error': 'Cannot remove the last admin'}), 400
-        
-        if 'is_admin' in data:
-            user.is_admin = data['is_admin']
-        
         if 'password' in data and data['password']:
-            user.password = generate_password_hash(data['password'])
-        
-        db.session.commit()
+            password_error = _password_error(data['password'])
+            if password_error:
+                return jsonify({'error': password_error}), 400
+        if 'password' in data and not data['password']:
+            return jsonify({'error': 'Password cannot be empty'}), 400
+
+        with _registration_lock:
+            # Prevent removing the last admin.
+            if 'is_admin' in data and not data['is_admin']:
+                admin_count = User.query.filter_by(is_admin=True).count()
+                if admin_count == 1 and user.is_admin:
+                    return jsonify({'error': 'Cannot remove the last admin'}), 400
+
+            if 'is_admin' in data:
+                user.is_admin = data['is_admin']
+                if not data['is_admin']:
+                    user.session_version = (user.session_version or 0) + 1
+
+            if 'password' in data:
+                user.password = generate_password_hash(data['password'])
+                user.session_version = (user.session_version or 0) + 1
+
+            db.session.commit()
+
+        if user.id == session.get('user_id'):
+            session['sv'] = user.session_version
         return jsonify({'message': 'User updated'})
     
     elif request.method == 'DELETE':
-        # Prevent deleting yourself
-        if user.id == session['user_id']:
-            return jsonify({'error': 'Cannot delete your own account'}), 400
-        
-        # Prevent deleting the last admin
-        if user.is_admin:
-            admin_count = User.query.filter_by(is_admin=True).count()
-            if admin_count == 1:
-                return jsonify({'error': 'Cannot delete the last admin'}), 400
-        
-        db.session.delete(user)
-        db.session.commit()
+        with _registration_lock:
+            # Prevent deleting yourself.
+            if user.id == session['user_id']:
+                return jsonify({'error': 'Cannot delete your own account'}), 400
+
+            # Prevent deleting the last admin.
+            if user.is_admin:
+                admin_count = User.query.filter_by(is_admin=True).count()
+                if admin_count == 1:
+                    return jsonify({'error': 'Cannot delete the last admin'}), 400
+
+            db.session.delete(user)
+            db.session.commit()
         return jsonify({'message': 'User deleted'})
 
 @app.route('/api/config/registrations-enabled', methods=['GET'])
