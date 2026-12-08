@@ -55,6 +55,9 @@
         <span class="chk-inline" title={fullDate(repo.last_checked, prefs.hour24)}>
           {#if repo.latest_release_url}<span class="dot">•</span>{/if}Checked {ago(repo.last_checked)}
         </span>
+        {#if repo.last_check_ok === false}
+          <span class="checkfail" title={repo.last_error || 'The last check failed.'}>Check failed</span>
+        {/if}
         {#if repo.notify_mode === 'none'}
           <span class="routeflag">Notifications off</span>
         {:else if repo.notify_mode === 'selected'}
@@ -104,6 +107,7 @@
   .meta a { display: inline-flex; align-items: center; gap: 4px; color: var(--text-2); }
   .dot { opacity: .6; margin-right: 8px; }
   .routeflag { font-size: 11.5px; color: var(--text-3); border: 1px solid var(--line); border-radius: 999px; padding: 1px 7px; white-space: nowrap; }
+  .checkfail { font-size: 11.5px; color: var(--text); border-bottom: 1px dashed var(--text-3); white-space: nowrap; cursor: help; }
   .chk-inline { display: none; }
 
   /* Version is plain text: it wraps instead of truncating, so any tag length is readable. */

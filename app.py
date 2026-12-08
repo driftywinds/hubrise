@@ -352,6 +352,7 @@ def _find_token_record(plaintext, platform=None):
 class GitHubAPI:
     def __init__(self):
         self.current_token_index = 0
+        self.last_error = None
 
     def get_token(self):
         tokens = PlatformToken.query.filter_by(platform='github').all()
@@ -371,82 +372,80 @@ class GitHubAPI:
         return None
 
     
+    def _fetch_json(self, url, token=None):
+        headers = {'Authorization': f'token {token}'} if token else {}
+        try:
+            resp = requests.get(url, headers=headers, timeout=30, allow_redirects=False)
+        except requests.exceptions.Timeout:
+            self.last_error = 'request timed out'
+            return None
+        except requests.exceptions.RequestException as exc:
+            self.last_error = f'network error: {str(exc)[:160]}'
+            return None
+        self._update_rate_limit(token, resp)
+        if resp.status_code == 200:
+            try:
+                self.last_error = None
+                return resp.json()
+            except ValueError:
+                self.last_error = 'API returned invalid JSON'
+                return None
+        if resp.status_code == 404:
+            self.last_error = None  # a repository with no releases is not an error
+            return None
+        if 300 <= resp.status_code < 400:
+            self.last_error = f'HTTP {resp.status_code} redirect blocked'
+        else:
+            self.last_error = f'HTTP {resp.status_code}'
+        return None
+
     def get_latest_release(self, owner, repo, include_prereleases=False):
+        self.last_error = None
         if include_prereleases:
             return self._get_latest_release_with_prereleases(owner, repo)
-        
+
         url = f"https://api.github.com/repos/{owner}/{repo}/releases/latest"
-        headers = {}
-        
         token = self.get_token()
-        if token:
-            headers['Authorization'] = f'token {token}'
-        
-        try:
-            resp = requests.get(url, headers=headers, timeout=30)
-            
-            # Update rate limit info
-            self._update_rate_limit(token, resp)
-            
-            if resp.status_code == 200:
-                data = resp.json()
-                return {
-                    'tag_name': data.get('tag_name'),
-                    'html_url': data.get('html_url'),
-                    'name': data.get('name'),
-                    'body': data.get('body', '')[:2000],
-                    'published_at': data.get('published_at'),
-                    'prerelease': data.get('prerelease', False)
-                }
-            elif resp.status_code == 404:
-                return None
+        data = self._fetch_json(url, token)
+        if data is None and token and self.last_error and ('HTTP 401' in self.last_error or 'HTTP 403' in self.last_error):
+            data = self._fetch_json(url, None)
+        if data is None:
+            if self.last_error:
+                print(f"Error fetching release for {owner}/{repo}: {self.last_error}")
             return None
-        except requests.exceptions.Timeout:
-            print(f"Timeout fetching release for {owner}/{repo} - will retry next cycle")
-            return None
-        except requests.exceptions.RequestException as e:
-            print(f"Network error fetching release for {owner}/{repo}: {e}")
-            return None
-        except Exception as e:
-            print(f"Error fetching release for {owner}/{repo}: {e}")
-            return None
-    
+        return {
+            'tag_name': data.get('tag_name'),
+            'html_url': data.get('html_url'),
+            'name': data.get('name'),
+            'body': data.get('body', ''),
+            'published_at': data.get('published_at'),
+            'prerelease': data.get('prerelease', False)
+        }
+
     def _get_latest_release_with_prereleases(self, owner, repo):
-        """Fetch latest release including pre-releases by listing all releases."""
-        url = f"https://api.github.com/repos/{owner}/{repo}/releases?per_page=10"
-        headers = {}
-        
+        """Fetch the newest release, including pre-releases."""
+        url = f"https://api.github.com/repos/{owner}/{repo}/releases?per_page=100"
         token = self.get_token()
-        if token:
-            headers['Authorization'] = f'token {token}'
-        
-        try:
-            resp = requests.get(url, headers=headers, timeout=30)
-            self._update_rate_limit(token, resp)
-            
-            if resp.status_code == 200:
-                releases = [release for release in resp.json() if not release.get('draft')]
-                if releases:
-                    # Return the most recent published release (first in list)
-                    data = releases[0]
-                    return {
-                        'tag_name': data.get('tag_name'),
-                        'html_url': data.get('html_url'),
-                        'name': data.get('name'),
-                        'body': (data.get('body') or '')[:2000],
-                        'published_at': data.get('published_at'),
-                        'prerelease': data.get('prerelease', False)
-                    }
+        releases = self._fetch_json(url, token)
+        if releases is None and token and self.last_error and ('HTTP 401' in self.last_error or 'HTTP 403' in self.last_error):
+            releases = self._fetch_json(url, None)
+        if not isinstance(releases, list) or not releases:
+            if self.last_error:
+                print(f"Error fetching releases for {owner}/{repo}: {self.last_error}")
             return None
-        except requests.exceptions.Timeout:
-            print(f"Timeout fetching releases for {owner}/{repo} - will retry next cycle")
+        releases = [release for release in releases if not release.get('draft')]
+        if not releases:
             return None
-        except requests.exceptions.RequestException as e:
-            print(f"Network error fetching releases for {owner}/{repo}: {e}")
-            return None
-        except Exception as e:
-            print(f"Error fetching releases for {owner}/{repo}: {e}")
-            return None
+        data = releases[0]
+        return {
+            'tag_name': data.get('tag_name'),
+            'html_url': data.get('html_url'),
+            'name': data.get('name'),
+            'body': data.get('body') or '',
+            'published_at': data.get('published_at'),
+            'prerelease': data.get('prerelease', False)
+        }
+
     
     def _update_rate_limit(self, token, resp):
         """Update rate limit info for the given token."""
@@ -472,7 +471,7 @@ class GitHubAPI:
         url = "https://api.github.com/rate_limit"
         headers = {'Authorization': f'token {token}'}
         try:
-            resp = requests.get(url, headers=headers, timeout=10)
+            resp = requests.get(url, headers=headers, timeout=10, allow_redirects=False)
             return resp.status_code == 200
         except:
             return False
@@ -485,6 +484,7 @@ class GitLabAPI:
 
     def __init__(self):
         self.current_token_index = 0
+        self.last_error = None
 
     def get_token(self, instance_url=None):
         # A token is only valid for the instance it was configured for. Global GitLab
@@ -537,18 +537,28 @@ class GitLabAPI:
                     db.session.commit()
 
     def _fetch_releases(self, url, headers):
-        """Fetch releases from the GitLab API. Returns a list or None."""
-        resp = requests.get(url, headers=headers, timeout=30)
+        """Fetch releases from the GitLab API. Returns a list, or None on failure."""
+        try:
+            resp = requests.get(url, headers=headers, timeout=30, allow_redirects=False)
+        except requests.exceptions.Timeout:
+            self.last_error = 'request timed out'
+            return None
+        except requests.exceptions.RequestException as exc:
+            self.last_error = f'network error: {str(exc)[:160]}'
+            return None
         used_token = headers.get('PRIVATE-TOKEN')
         self._update_rate_limit(used_token, resp)
 
         if resp.status_code != 200:
+            self.last_error = f'HTTP {resp.status_code}'
             return None
-
-        releases = resp.json()
-        if not releases:
+        try:
+            releases = resp.json()
+        except ValueError:
+            self.last_error = 'API returned invalid JSON'
             return None
-        return releases
+        self.last_error = None
+        return releases if isinstance(releases, list) else None
 
     def _process_releases(self, releases, project_path, include_prereleases, instance_url):
         """Process a list of releases and extract the latest one."""
@@ -572,7 +582,7 @@ class GitLabAPI:
             'tag_name': tag_name,
             'html_url': self._build_release_html_url(project_path, tag_name, instance_url),
             'name': data.get('name'),
-            'body': (data.get('description') or '')[:2000],
+            'body': data.get('description') or '',
             'published_at': data.get('released_at'),
             'prerelease': _tag_is_prerelease(tag_name)
         }
@@ -589,33 +599,23 @@ class GitLabAPI:
         """
         base_url = self._build_base_url(instance_url)
         encoded_path = urllib.parse.quote(project_path, safe='')
+        self.last_error = None
 
         # GitLab doesn't have a dedicated "latest non-prerelease" endpoint.
         # We always fetch the recent releases list and filter if needed.
-        url = f"{base_url}/api/v4/projects/{encoded_path}/releases?per_page=20"
+        url = f"{base_url}/api/v4/projects/{encoded_path}/releases?per_page=100"
 
         releases = None
         token = self.get_token(instance_url)
 
-        try:
-            # Try with token first (may return None if token is invalid/expired)
-            if token:
-                releases = self._fetch_releases(url, {'PRIVATE-TOKEN': token})
-
-            # If token-based request failed or no token, try without auth (public repos)
-            if releases is None:
-                releases = self._fetch_releases(url, {})
-        except requests.exceptions.Timeout:
-            print(f"Timeout fetching release for {project_path} - will retry next cycle")
-            return None
-        except requests.exceptions.RequestException as e:
-            print(f"Network error fetching release for {project_path}: {e}")
-            return None
-        except Exception as e:
-            print(f"Error fetching release for {project_path}: {e}")
-            return None
+        if token:
+            releases = self._fetch_releases(url, {'PRIVATE-TOKEN': token})
+        if releases is None:
+            releases = self._fetch_releases(url, {})
 
         if releases is None:
+            if self.last_error:
+                print(f"Error fetching release for {project_path}: {self.last_error}")
             return None
 
         return self._process_releases(releases, project_path, include_prereleases, instance_url)
@@ -626,7 +626,7 @@ class GitLabAPI:
         url = f"{base_url}/api/v4/user"
         headers = {'PRIVATE-TOKEN': token}
         try:
-            resp = requests.get(url, headers=headers, timeout=10)
+            resp = requests.get(url, headers=headers, timeout=10, allow_redirects=False)
             return resp.status_code == 200
         except:
             return False
@@ -646,7 +646,7 @@ GITHUB_HOSTS = ('github.com', 'www.github.com')
 GITLAB_HOSTS = ('gitlab.com', 'www.gitlab.com')
 CODEBERG_HOSTS = ('codeberg.org', 'www.codeberg.org')
 _REPO_SEGMENT_RE = re.compile(r'^[A-Za-z0-9._-]+$')
-_PRERELEASE_TAG_RE = re.compile(r'[-.](alpha|beta|rc|pre|preview|dev|nightly|snapshot|canary)([.\-]|$)', re.IGNORECASE)
+_PRERELEASE_TAG_RE = re.compile(r'[-.](alpha|beta|rc|pre|preview|dev|nightly|snapshot|canary)([.\-\d]|$)', re.IGNORECASE)
 
 
 def _tag_is_prerelease(tag):
@@ -713,6 +713,7 @@ class GiteaCompatibleAPI:
 
     def __init__(self):
         self.current_token_index = 0
+        self.last_error = None
 
     def get_token(self, platform, instance_url=None):
         """Get a token for the specific Gitea-compatible platform and instance.
@@ -772,15 +773,27 @@ class GiteaCompatibleAPI:
 
     def _fetch_releases(self, url, headers):
         """Fetch releases from the API. Returns list of releases or None."""
-        resp = requests.get(url, headers=headers, timeout=30)
+        try:
+            resp = requests.get(url, headers=headers, timeout=30, allow_redirects=False)
+        except requests.exceptions.Timeout:
+            self.last_error = 'request timed out'
+            return None
+        except requests.exceptions.RequestException as exc:
+            self.last_error = f'network error: {str(exc)[:160]}'
+            return None
         token = headers.get('Authorization', '').replace('token ', '')
         self._update_rate_limit(token, resp)
 
         if resp.status_code != 200:
+            self.last_error = f'HTTP {resp.status_code}'
             return None
-
-        releases = resp.json()
-        return releases if releases else None
+        try:
+            releases = resp.json()
+        except ValueError:
+            self.last_error = 'API returned invalid JSON'
+            return None
+        self.last_error = None
+        return releases if isinstance(releases, list) else None
 
     def _process_releases(self, releases, owner, repo, include_prereleases, base_url):
         """Process a list of releases and extract the latest one."""
@@ -802,7 +815,7 @@ class GiteaCompatibleAPI:
             'tag_name': tag_name,
             'html_url': self._build_release_html_url(owner, repo, tag_name, base_url),
             'name': data.get('name'),
-            'body': (data.get('body') or '')[:2000],
+            'body': data.get('body') or '',
             'published_at': data.get('created_at') or data.get('published_at'),
             'prerelease': bool(data.get('prerelease', False))
         }
@@ -821,30 +834,20 @@ class GiteaCompatibleAPI:
         base_url = self._build_base_url(platform, instance_url)
         quoted_owner = urllib.parse.quote(owner, safe='')
         quoted_repo = urllib.parse.quote(repo, safe='')
-        url = f"{base_url}/api/v1/repos/{quoted_owner}/{quoted_repo}/releases?limit=20"
+        self.last_error = None
+        url = f"{base_url}/api/v1/repos/{quoted_owner}/{quoted_repo}/releases?limit=100"
 
         releases = None
         token = self.get_token(platform, instance_url)
 
-        try:
-            # Try with token first
-            if token:
-                releases = self._fetch_releases(url, {'Authorization': f'token {token}'})
-
-            # If token-based request failed or no token, try without auth (public repos)
-            if releases is None:
-                releases = self._fetch_releases(url, {})
-        except requests.exceptions.Timeout:
-            print(f"Timeout fetching release for {owner}/{repo} on {platform} - will retry next cycle")
-            return None
-        except requests.exceptions.RequestException as e:
-            print(f"Network error fetching release for {owner}/{repo} on {platform}: {e}")
-            return None
-        except Exception as e:
-            print(f"Error fetching release for {owner}/{repo} on {platform}: {e}")
-            return None
+        if token:
+            releases = self._fetch_releases(url, {'Authorization': f'token {token}'})
+        if releases is None:
+            releases = self._fetch_releases(url, {})
 
         if releases is None:
+            if self.last_error:
+                print(f"Error fetching release for {owner}/{repo} on {platform}: {self.last_error}")
             return None
 
         return self._process_releases(releases, owner, repo, include_prereleases, base_url)
@@ -855,7 +858,7 @@ class GiteaCompatibleAPI:
         url = f"{base_url}/api/v1/user"
         headers = {'Authorization': f'token {token}'}
         try:
-            resp = requests.get(url, headers=headers, timeout=10)
+            resp = requests.get(url, headers=headers, timeout=10, allow_redirects=False)
             return resp.status_code == 200
         except:
             return False
@@ -893,133 +896,229 @@ class MonitoringService:
         self.running = False
         self.thread = None
         self._lock = threading.Lock()
+        self._trigger_lock = threading.Lock()
+        self._manual_thread = None
 
     def start(self):
-        if not self.running:
+        with self._trigger_lock:
+            if self.running and self.thread and self.thread.is_alive():
+                return
             self.running = True
-            self.thread = threading.Thread(target=self._monitor_loop, daemon=True)
+            self.thread = threading.Thread(target=self._monitor_loop, daemon=True, name='hubrise-monitor')
             self.thread.start()
 
     def stop(self):
         self.running = False
 
-    def run_once(self):
-        """Run one poll. Returns False when another poll is already in progress."""
+    def run_once(self, force=False):
+        """Run one poll. Returns stats, or None when another poll is already running."""
         if not self._lock.acquire(blocking=False):
-            return False
+            return None
+        run = None
         try:
             with app.app_context():
-                self._check_repositories()
-            return True
+                run = PollRun(started_at=_utcnow_naive(), status='running')
+                db.session.add(run)
+                db.session.commit()
+                try:
+                    stats = self._check_repositories(force=force)
+                    run = db.session.get(PollRun, run.id)
+                    run.status = 'success'
+                    run.repos_checked = stats['checked']
+                    run.releases_found = stats['releases']
+                    run.notifications_queued = stats['queued']
+                    run.finished_at = _utcnow_naive()
+                    db.session.commit()
+                    return stats
+                except Exception as exc:
+                    db.session.rollback()
+                    run = db.session.get(PollRun, run.id)
+                    if run:
+                        run.status = 'failed'
+                        run.error = str(exc)[:2000]
+                        run.finished_at = _utcnow_naive()
+                        db.session.commit()
+                    raise
         finally:
             self._lock.release()
 
     def trigger_poll(self):
-        """Start a poll in the background without blocking the HTTP request."""
-        if self._lock.locked():
-            return False
-        threading.Thread(target=self._run_once_safely, daemon=True).start()
-        return True
+        """Start a forced poll in the background without blocking the HTTP request."""
+        with self._trigger_lock:
+            if self._lock.locked() or (self._manual_thread and self._manual_thread.is_alive()):
+                return False
+            self._manual_thread = threading.Thread(target=self._run_once_safely, daemon=True)
+            self._manual_thread.start()
+            return True
 
     def _run_once_safely(self):
         try:
-            self.run_once()
+            self.run_once(force=True)
         except Exception as e:
             print(f"Manual poll error: {e}")
 
     def _monitor_loop(self):
         while self.running:
-            interval = 60
             try:
                 self.run_once()
-                # Get polling interval (in minutes) - inside app context
-                with app.app_context():
-                    config = Config.query.filter_by(key='polling_interval').first()
-                    interval = int(config.value) if config else 60
             except Exception as e:
                 print(f"Monitor error: {e}")
+            # Check every 30s so newly-added or backed-off repositories become due promptly.
+            time.sleep(30)
 
-            time.sleep(max(1, interval) * 60)
-    
-    def _check_repositories(self):
+    def _poll_interval_minutes(self):
+        config = Config.query.filter_by(key='polling_interval').first()
+        try:
+            return max(1, int(config.value)) if config else 60
+        except (TypeError, ValueError):
+            return 60
+
+    def _repo_interval(self, repo, default_minutes):
+        try:
+            return max(1, int(repo.check_interval_minutes or default_minutes))
+        except (TypeError, ValueError):
+            return default_minutes
+
+    def _failure_delay_minutes(self, failures, base_minutes):
+        return min(360, max(base_minutes, base_minutes * (2 ** min(max(failures, 1), 5))))
+
+    def _fetch_latest(self, repo, include_prereleases):
+        api_handler = get_api_handler(repo.platform)
+        if repo.platform == 'github':
+            latest = api_handler.get_latest_release(
+                repo.repo_owner, repo.repo_name,
+                include_prereleases=include_prereleases
+            )
+        elif repo.platform == 'gitlab':
+            latest = api_handler.get_latest_release(
+                repo.repo_owner,
+                include_prereleases=include_prereleases,
+                instance_url=repo.instance_url
+            )
+        elif repo.platform in GITEA_COMPATIBLE_PLATFORMS:
+            latest = api_handler.get_latest_release(
+                repo.repo_owner, repo.repo_name,
+                include_prereleases=include_prereleases,
+                platform=repo.platform,
+                instance_url=repo.instance_url
+            )
+        else:
+            raise ValueError(f"Unknown platform '{repo.platform}'")
+        return latest, getattr(api_handler, 'last_error', None)
+
+    def _mark_check_failure(self, repo, error, default_interval):
+        now = _utcnow_naive()
+        repo.last_checked = now
+        repo.last_check_ok = False
+        repo.last_error = (error or 'unknown error')[:1000]
+        repo.last_error_at = now
+        repo.consecutive_failures = (repo.consecutive_failures or 0) + 1
+        repo.next_check_at = now + timedelta(
+            minutes=self._failure_delay_minutes(repo.consecutive_failures, default_interval)
+        )
+
+    def _apply_release(self, repo, latest, default_interval, stats):
+        now = _utcnow_naive()
+        was_initialized = bool(repo.initialized)
+        tag_changed = latest['tag_name'] != repo.latest_release
+        queued = 0
+        if tag_changed:
+            fetched_at = _parse_release_time(latest.get('published_at'))
+            previous_at = _as_naive_utc(repo.latest_release_published_at)
+            is_older = bool(fetched_at and previous_at and fetched_at < previous_at)
+            repo.latest_release = latest['tag_name']
+            repo.latest_release_url = latest.get('html_url')
+            repo.latest_release_body = latest.get('body', '')
+            if fetched_at:
+                repo.latest_release_published_at = fetched_at
+            repo.initialized = True
+            if was_initialized and not is_older:
+                queued = self._queue_notifications(repo, latest)
+                stats['releases'] += 1
+        else:
+            # Same tag: refresh body/URL, but never emit another notification.
+            latest_body = latest.get('body', '')
+            latest_url = latest.get('html_url')
+            fetched_at = _parse_release_time(latest.get('published_at'))
+            if latest_body and latest_body != repo.latest_release_body:
+                repo.latest_release_body = latest_body
+            if latest_url and latest_url != repo.latest_release_url:
+                repo.latest_release_url = latest_url
+            if fetched_at and (
+                not repo.latest_release_published_at
+                or fetched_at > _as_naive_utc(repo.latest_release_published_at)
+            ):
+                repo.latest_release_published_at = fetched_at
+            repo.initialized = True
+        repo.last_checked = now
+        repo.last_check_ok = True
+        repo.last_error = None
+        repo.last_error_at = None
+        repo.consecutive_failures = 0
+        repo.next_check_at = now + timedelta(minutes=self._repo_interval(repo, default_interval))
+        stats['queued'] += queued
+
+    def _check_repositories(self, force=False):
+        """Fetch each logical repository once, then fan the result out to every tracker."""
+        default_interval = self._poll_interval_minutes()
+        now = _utcnow_naive()
         repos = Repository.query.all()
+        if not force:
+            repos = [
+                repo for repo in repos
+                if not repo.next_check_at or _as_naive_utc(repo.next_check_at) <= now
+            ]
 
+        groups = {}
         for repo in repos:
+            key = (
+                repo.platform,
+                (repo.instance_url or '').lower(),
+                (repo.repo_owner or '').lower(),
+                (repo.repo_name or '').lower(),
+                bool(repo.notify_pre_releases),
+            )
+            groups.setdefault(key, []).append(repo)
+
+        stats = {'checked': 0, 'releases': 0, 'queued': 0, 'failed': 0}
+        for (_, _, owner, name, include_pre), group in groups.items():
+            platform = group[0].platform
+            display = owner if platform == 'gitlab' else f'{owner}/{name}'
             try:
-                api_handler = get_api_handler(repo.platform)
-
-                if repo.platform == 'github':
-                    latest = api_handler.get_latest_release(
-                        repo.repo_owner, repo.repo_name,
-                        include_prereleases=repo.notify_pre_releases
-                    )
-                elif repo.platform == 'gitlab':
-                    latest = api_handler.get_latest_release(
-                        repo.repo_owner,
-                        include_prereleases=repo.notify_pre_releases,
-                        instance_url=repo.instance_url
-                    )
-                elif repo.platform in GITEA_COMPATIBLE_PLATFORMS:
-                    latest = api_handler.get_latest_release(
-                        repo.repo_owner, repo.repo_name,
-                        include_prereleases=repo.notify_pre_releases,
-                        platform=repo.platform,
-                        instance_url=repo.instance_url
-                    )
-                else:
-                    print(f"Unknown platform '{repo.platform}' for repo {repo.id}")
-                    continue
-
-                if latest:
-                    # Check if this is a new/different release
-                    if latest['tag_name'] != repo.latest_release:
-                        # New release detected
-                        was_initialized = bool(repo.initialized)
-                        fetched_at = _parse_release_time(latest.get('published_at'))
-                        previous_at = _as_naive_utc(repo.latest_release_published_at)
-                        is_older = bool(fetched_at and previous_at and fetched_at < previous_at)
-                        repo.latest_release = latest['tag_name']
-                        repo.latest_release_url = latest['html_url']
-                        repo.latest_release_body = latest.get('body', '')
-                        if fetched_at:
-                            repo.latest_release_published_at = fetched_at
-                        repo.initialized = True
-                        repo.last_checked = _utcnow_naive()
-                        queued = 0
-                        if was_initialized and not is_older:
-                            queued = self._queue_notifications(repo, latest)
-                        db.session.commit()
-                        if queued:
-                            delivery_worker.wake()
-
-                        # The very first observation of a repository is a baseline, not news.
-                        # After that, a transition from "no release" to a release is genuinely new.
-                        # Ignore older releases too: turning pre-releases off (or a deleted
-                        # release) must not announce an old tag as if it just shipped.
+                latest, error = self._fetch_latest(group[0], include_pre)
+            except Exception as exc:
+                latest, error = None, str(exc)
+            for repo in group:
+                stats['checked'] += 1
+                try:
+                    if latest:
+                        self._apply_release(repo, latest, default_interval, stats)
+                    elif error:
+                        self._mark_check_failure(repo, error, default_interval)
+                        stats['failed'] += 1
                     else:
-                        # Same release tag — always refresh body/URL to ensure
-                        # data is current (covers case where initial fetch stored
-                        # the tag but body was empty, or body was truncated)
-                        latest_body = latest.get('body', '')
-                        latest_url = latest.get('html_url')
-                        fetched_at = _parse_release_time(latest.get('published_at'))
-                        if latest_body and latest_body != repo.latest_release_body:
-                            repo.latest_release_body = latest_body
-                        if latest_url and latest_url != repo.latest_release_url:
-                            repo.latest_release_url = latest_url
-                        if fetched_at and (not repo.latest_release_published_at or fetched_at > _as_naive_utc(repo.latest_release_published_at)):
-                            repo.latest_release_published_at = fetched_at
-                        repo.initialized = True
+                        # A clean 404/empty release list is a successful check.
                         repo.last_checked = _utcnow_naive()
-                        db.session.commit()
-                else:
-                    repo.last_checked = _utcnow_naive()
+                        repo.last_check_ok = True
+                        repo.last_error = None
+                        repo.last_error_at = None
+                        repo.consecutive_failures = 0
+                        repo.next_check_at = _utcnow_naive() + timedelta(
+                            minutes=self._repo_interval(repo, default_interval)
+                        )
                     db.session.commit()
+                    if latest and repo.initialized:
+                        delivery_worker.wake()
+                except Exception as exc:
+                    db.session.rollback()
+                    repo = db.session.get(Repository, repo.id)
+                    if repo:
+                        self._mark_check_failure(repo, f'check update failed: {exc}', default_interval)
+                        db.session.commit()
+                    stats['failed'] += 1
+                    print(f"Error updating {display}: {exc}")
+        return stats
 
-                time.sleep(1)  # Rate limiting between repos
-            except Exception as e:
-                display_name = repo.repo_owner if repo.platform == 'gitlab' else f"{repo.repo_owner}/{repo.repo_name}"
-                print(f"Error checking {display_name}: {e}")
     
     def _resolve_endpoint(self, endpoint_str):
         """
@@ -1496,6 +1595,9 @@ def repositories():
             'last_checked': r.last_checked.isoformat() if r.last_checked else None,
             'last_check_ok': r.last_check_ok,
             'last_error': r.last_error,
+            'last_error_at': r.last_error_at.isoformat() if r.last_error_at else None,
+            'next_check_at': r.next_check_at.isoformat() if r.next_check_at else None,
+            'check_interval_minutes': r.check_interval_minutes,
             'added_at': r.added_at.isoformat() if r.added_at else None
         } for r in repos])
     
@@ -1552,20 +1654,21 @@ def repositories():
         if instance_url and not _host_is_safe(repo_host):
             return jsonify({'error': 'That instance address is not allowed. Resolve it to a public host or enable ALLOW_PRIVATE_ENDPOINTS.'}), 400
 
-        # Check by logical identity so trailing slashes or .git suffixes cannot add duplicates.
-        existing = Repository.query.filter_by(
-            user_id=session['user_id'],
-            platform=platform,
-            repo_owner=owner,
-            repo_name=name,
-            instance_url=instance_url,
-        ).first()
+        # Check by logical identity so trailing slashes, case, or .git suffixes cannot add duplicates.
+        existing = next((
+            row for row in Repository.query.filter_by(user_id=session['user_id']).all()
+            if row.platform == platform
+            and (row.repo_owner or '').lower() == owner.lower()
+            and (row.repo_name or '').lower() == name.lower()
+            and (row.instance_url or '').lower() == (instance_url or '').lower()
+        ), None)
 
         if existing:
             return jsonify({'error': 'Repository already added'}), 400
 
         # Fetch initial release info
         latest = None
+        initial_error = None
         try:
             api_handler = get_api_handler(platform)
             if platform == 'github':
@@ -1576,6 +1679,7 @@ def repositories():
                 latest = api_handler.get_latest_release(
                     owner, name, platform=platform, instance_url=instance_url
                 )
+            initial_error = getattr(api_handler, 'last_error', None) if latest is None else None
         except ValueError as e:
             return jsonify({'error': str(e)}), 400
 
@@ -1591,7 +1695,12 @@ def repositories():
             latest_release_published_at=_parse_release_time(latest.get('published_at')) if latest else None,
             latest_release_body=latest.get('body', '') if latest else None,
             initialized=True,
-            last_checked=datetime.now(timezone.utc)
+            last_checked=_utcnow_naive(),
+            last_check_ok=not bool(initial_error),
+            last_error=initial_error,
+            last_error_at=_utcnow_naive() if initial_error else None,
+            next_check_at=_utcnow_naive(),
+            notify_mode='all',
         )
         db.session.add(repo)
         db.session.commit()
@@ -1940,6 +2049,30 @@ def admin_tokens():
             db.session.commit()
         return jsonify({'message': 'Token deleted'})
 
+@app.route('/api/admin/poll-status', methods=['GET'])
+@admin_required
+def poll_status():
+    runs = PollRun.query.order_by(PollRun.started_at.desc()).limit(20).all()
+    current = PollRun.query.filter_by(status='running').order_by(PollRun.started_at.desc()).first()
+    return jsonify({
+        'running': bool(current),
+        'current': {
+            'id': current.id,
+            'started_at': current.started_at.isoformat() if current.started_at else None,
+        } if current else None,
+        'runs': [{
+            'id': run.id,
+            'started_at': run.started_at.isoformat() if run.started_at else None,
+            'finished_at': run.finished_at.isoformat() if run.finished_at else None,
+            'status': run.status,
+            'repos_checked': run.repos_checked,
+            'releases_found': run.releases_found,
+            'notifications_queued': run.notifications_queued,
+            'error': run.error,
+        } for run in runs],
+    })
+
+
 @app.route('/api/admin/poll-now', methods=['POST'])
 @admin_required
 def poll_now():
@@ -1947,7 +2080,7 @@ def poll_now():
     started = monitor_service.trigger_poll()
     if started:
         return jsonify({'message': 'Poll started in the background'}), 202
-    return jsonify({'message': 'A poll is already running'}), 202
+    return jsonify({'message': 'A poll is already running'}), 409
 
 
 @app.route('/api/admin/debug-repo/<int:repo_id>', methods=['GET'])
@@ -2303,6 +2436,7 @@ def init_database():
             conn.execute(text('CREATE INDEX IF NOT EXISTS ix_delivery_user_created ON notification_delivery (user_id, created_at)'))
             conn.execute(text('CREATE INDEX IF NOT EXISTS ix_delivery_due ON notification_delivery (status, next_attempt_at)'))
             conn.execute(text('PRAGMA user_version = 3'))
+            conn.execute(text("UPDATE poll_run SET status = 'failed', finished_at = CURRENT_TIMESTAMP, error = 'Interrupted by restart' WHERE status = 'running'"))
             conn.commit()
 
         if not Config.query.filter_by(key='polling_interval').first():

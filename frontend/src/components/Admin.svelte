@@ -13,6 +13,8 @@
   let users = $state([]);
   let loading = $state(true);
   let polling = $state(false);
+  let pollRuns = $state([]);
+  let pollCurrent = $state(null);
 
   let nu = $state(''), np = $state(''), na = $state(false);
   let tp = $state('github'), tl = $state(''), ti = $state(''), tt = $state('');
@@ -29,7 +31,19 @@
     } catch (e) { toast(e.message, 'error'); }
     finally { loading = false; }
   }
-  onMount(load);
+  async function loadPollStatus() {
+    try {
+      const data = await api.get('/api/admin/poll-status');
+      pollRuns = data.runs || [];
+      pollCurrent = data.current;
+    } catch { /* polling status is supplementary */ }
+  }
+  onMount(() => {
+    load();
+    loadPollStatus();
+    const timer = setInterval(loadPollStatus, 5000);
+    return () => clearInterval(timer);
+  });
 
   async function saveInterval(e) {
     e.preventDefault();
@@ -40,7 +54,7 @@
   }
   async function pollNow() {
     polling = true;
-    try { const d = await api.post('/api/admin/poll-now'); toast(d.message, 'success'); }
+    try { const d = await api.post('/api/admin/poll-now'); toast(d.message, 'success'); await loadPollStatus(); }
     catch (e) { toast(e.message, 'error'); }
     finally { polling = false; }
   }
@@ -100,8 +114,19 @@
       <form class="inline" onsubmit={saveInterval}>
         <div class="field grow"><label for="iv">Interval in minutes</label><input id="iv" class="input" type="number" min="1" step="1" bind:value={interval} /></div>
         <button class="btn primary">Save</button>
-        <button type="button" class="btn" onclick={pollNow} disabled={polling}><Icon name="refresh" size={15} />{polling ? 'Checking…' : 'Check now'}</button>
+        <button type="button" class="btn" onclick={pollNow} disabled={polling || !!pollCurrent}><Icon name="refresh" size={15} />{polling || pollCurrent ? 'Checking…' : 'Check now'}</button>
       </form>
+      {#if pollCurrent}
+        <p class="pollstate">A check is running now.</p>
+      {:else if pollRuns.length}
+        {@const run = pollRuns[0]}
+        <div class="pollstate">
+          <span class="tag">{run.status}</span>
+          <span>{run.repos_checked} checked{run.releases_found ? ` · ${run.releases_found} new` : ''}{run.notifications_queued ? ` · ${run.notifications_queued} queued` : ''}</span>
+          <span class="muted">{fullDate(run.finished_at || run.started_at, prefs.hour24)}</span>
+          {#if run.error}<span class="pollerror" title={run.error}>{run.error}</span>{/if}
+        </div>
+      {/if}
     </div>
 
     <div class="panel block">
@@ -177,6 +202,8 @@
   .head .hint { margin-top: 2px; }
   .head.row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
   .inline { display: flex; gap: 8px; align-items: end; flex-wrap: wrap; }
+  .pollstate { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; color: var(--text-2); font-size: 12.5px; }
+  .pollerror { color: var(--text); border-bottom: 1px dashed var(--text-3); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .grow { flex: 1; min-width: 160px; max-width: 240px; }
   .uform { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; align-items: end; }
   .uform .chk { display: flex; align-items: center; gap: 10px; font-size: 14px; height: 38px; }
