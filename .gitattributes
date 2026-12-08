@@ -1,2 +1,6 @@
-# Auto detect text files and perform LF normalization
-* text=auto
+# Normalize all text to LF on checkout.
+* text=auto eol=lf
+
+# These must always be LF, even on Windows checkouts, because Linux runs them.
+*.sh text eol=lf
+Dockerfile text eol=lf

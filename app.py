@@ -1,4 +1,4 @@
-from flask import Flask, render_template, request, jsonify, session, redirect, url_for, send_from_directory, g
+from flask import Flask, request, jsonify, session, send_from_directory, g
 from flask_sqlalchemy import SQLAlchemy
 from werkzeug.security import generate_password_hash, check_password_hash
 from datetime import datetime, timezone, timedelta
@@ -8,7 +8,6 @@ import socket
 import threading
 import time
 import requests
-import json
 import os
 import re
 import urllib.parse
@@ -1102,12 +1101,31 @@ def admin_required(f):
     return decorated
 
 # Routes
+@app.route('/healthz')
+def healthz():
+    """Liveness/readiness probe for Docker and reverse proxies."""
+    try:
+        db.session.execute(db.text('SELECT 1'))
+        return jsonify({'status': 'ok'})
+    except Exception:
+        return jsonify({'status': 'unavailable'}), 503
+
+
 @app.route('/')
 def index():
     if UI_DIR:
         return send_from_directory(UI_DIR, 'index.html')
-    # Fallback: UI not built yet, serve the legacy single-file page.
-    return render_template('index.html')
+    return (
+        '<!doctype html><meta charset="utf-8"><title>Hubrise UI is not built</title>'
+        '<style>body{font:16px/1.5 system-ui;max-width:44rem;margin:12vh auto;padding:0 1.5rem;color:#111}'
+        'code{background:#f1f1f1;padding:.15em .4em;border-radius:4px}</style>'
+        '<h1>Hubrise UI is not built</h1>'
+        '<p>The API is running, but the frontend bundle is missing.</p>'
+        '<p>Build it with <code>cd frontend &amp;&amp; npm ci &amp;&amp; npm run build</code>, then restart Hubrise. '
+        'The Docker image already includes a built UI.</p>',
+        503,
+        {'Content-Type': 'text/html; charset=utf-8'},
+    )
 
 @app.route('/api/register', methods=['POST'])
 def register():
