@@ -74,7 +74,7 @@ The compose file stores its SQLite database in `./data`. To follow what the app 
 docker compose logs -f
 ```
 
-> The compose file pulls `ghcr.io/driftywinds/hubrise`. If you prefer Docker Hub, change the image to `driftywinds/hubrise:latest`.
+> The compose file pulls `ghcr.io/driftywinds/hubrise`, which CI builds for every tested `main` commit. A Docker Hub mirror may lag behind GHCR; the GHCR image is authoritative.
 
 ## Screenshots
 
@@ -84,11 +84,17 @@ docker compose logs -f
 | :---: | :---: |
 | <a href="assets/screenshots/repositories-dark.png"><img src="assets/screenshots/repositories-dark.png" alt="Hubrise in dark mode" /></a> | <a href="assets/screenshots/admin-dark.png"><img src="assets/screenshots/admin-dark.png" alt="Hubrise admin settings" /></a> |
 
-### Release notes and notifications
+### Release notes and routing
 
-| Release notes | Notification endpoints |
+| Release notes | Per-repository routing |
 | :---: | :---: |
-| <a href="assets/screenshots/release-notes.png"><img src="assets/screenshots/release-notes.png" alt="A rendered release changelog" /></a> | <a href="assets/screenshots/notifications.png"><img src="assets/screenshots/notifications.png" alt="Apprise notification endpoints" /></a> |
+| <a href="assets/screenshots/release-notes.png"><img src="assets/screenshots/release-notes.png" alt="A rendered release changelog" /></a> | <a href="assets/screenshots/routing.png"><img src="assets/screenshots/routing.png" alt="Choosing which endpoints receive a repository's releases" /></a> |
+
+### Delivery log and masked secrets
+
+<p align="center">
+  <a href="assets/screenshots/notifications.png"><img src="assets/screenshots/notifications.png" alt="Notification endpoints and recent deliveries, with URLs masked" /></a>
+</p>
 
 ### On a phone
 

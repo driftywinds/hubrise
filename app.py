@@ -591,12 +591,20 @@ class GitHubAPI:
 
     def _get_latest_release_with_prereleases(self, owner, repo):
         """Fetch the newest release, including pre-releases."""
-        url = f"https://api.github.com/repos/{owner}/{repo}/releases?per_page=100"
         token = self.get_token()
-        releases = self._fetch_json(url, token)
-        if releases is None and token and self.last_error and ('HTTP 401' in self.last_error or 'HTTP 403' in self.last_error):
-            releases = self._fetch_json(url, None)
-        if not isinstance(releases, list) or not releases:
+        releases = []
+        for page in range(1, 4):
+            url = f"https://api.github.com/repos/{owner}/{repo}/releases?per_page=100&page={page}"
+            page_data = self._fetch_json(url, token)
+            if page_data is None and token and self.last_error and ('HTTP 401' in self.last_error or 'HTTP 403' in self.last_error):
+                token = None
+                page_data = self._fetch_json(url, None)
+            if not isinstance(page_data, list) or not page_data:
+                break
+            releases.extend(page_data)
+            if len(page_data) < 100:
+                break
+        if not releases:
             if self.last_error:
                 print(f"Error fetching releases for {owner}/{repo}: {self.last_error}")
             return None
@@ -772,15 +780,22 @@ class GitLabAPI:
         # We always fetch the recent releases list and filter if needed.
         url = f"{base_url}/api/v4/projects/{encoded_path}/releases?per_page=100"
 
-        releases = None
+        releases = []
         token = self.get_token(instance_url)
+        for page in range(1, 6):
+            page_url = f"{url}&page={page}"
+            page_releases = self._fetch_releases(page_url, {'PRIVATE-TOKEN': token} if token else {})
+            if page_releases is None and token:
+                # Wrong/expired token: continue the remaining pages unauthenticated.
+                token = None
+                page_releases = self._fetch_releases(page_url, {})
+            if page_releases is None:
+                break
+            releases.extend(page_releases)
+            if len(page_releases) < 100:
+                break
 
-        if token:
-            releases = self._fetch_releases(url, {'PRIVATE-TOKEN': token})
-        if releases is None:
-            releases = self._fetch_releases(url, {})
-
-        if releases is None:
+        if not releases:
             if self.last_error:
                 print(f"Error fetching release for {project_path}: {self.last_error}")
             return None
@@ -1010,15 +1025,23 @@ class GiteaCompatibleAPI:
         self.last_error = None
         url = f"{base_url}/api/v1/repos/{quoted_owner}/{quoted_repo}/releases?limit=100"
 
-        releases = None
+        releases = []
         token = self.get_token(platform, instance_url)
+        for page in range(1, 6):
+            page_url = f"{url}&page={page}"
+            page_releases = self._fetch_releases(
+                page_url, {'Authorization': f'token {token}'} if token else {}
+            )
+            if page_releases is None and token:
+                token = None
+                page_releases = self._fetch_releases(page_url, {})
+            if page_releases is None:
+                break
+            releases.extend(page_releases)
+            if len(page_releases) < 100:
+                break
 
-        if token:
-            releases = self._fetch_releases(url, {'Authorization': f'token {token}'})
-        if releases is None:
-            releases = self._fetch_releases(url, {})
-
-        if releases is None:
+        if not releases:
             if self.last_error:
                 print(f"Error fetching release for {owner}/{repo} on {platform}: {self.last_error}")
             return None
