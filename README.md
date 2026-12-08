@@ -34,6 +34,9 @@ Hubrise is a small, self-hosted service that watches your repositories and tells
 - **One list for every project.** GitHub, GitLab, Codeberg, Gitea and Forgejo side by side, with the latest version and the last time each one was checked.
 - **Releases, not just tags.** Expand any row to read the full changelog, rendered from Markdown, without opening a new tab.
 - **Notifications that fit your stack.** Apprise turns one URL into Telegram, Discord, Slack, Matrix, ntfy, email, webhooks and [100+ other services](https://github.com/caronc/apprise/wiki).
+- **Route by repository.** Send a noisy project to one channel while everything else goes to your main feed, or mute notifications for a repository entirely.
+- **Delivery you can trust.** Notifications are queued, retried with backoff, and shown in a delivery log with the actual error when a channel fails.
+- **Secrets stay secret.** Platform tokens and Apprise URLs are encrypted at rest and masked in the API and interface.
 - **Pre-releases on your terms.** A single switch per repository decides whether release candidates count.
 - **Built for rate limits.** Add several API tokens per platform; Hubrise rotates through them as limits run down.
 - **Self-hosted and multi-user.** The first account becomes the administrator. No telemetry and no external account.
@@ -98,11 +101,12 @@ The layout collapses to a top bar and a bottom tab bar — no separate mobile ap
 ## How it works
 
 1. You paste a repository URL. Hubrise detects the platform, fetches the latest release and stores it.
-2. A background worker checks every tracked repository on your polling interval — 60 minutes by default.
-3. When the tag changes, Hubrise saves the new release and sends its title, version and notes to each of your notification endpoints.
-4. The first check after a repository is added is silent, so you are not spammed with releases that already existed.
+2. A background worker checks the repositories that are due, grouped so the same project is fetched once even when several users track it.
+3. When the tag changes, Hubrise saves the release and writes one delivery per routed endpoint into a durable outbox.
+4. The outbox sends each delivery, retries failures with backoff, and records the real outcome in **Notifications → Recent deliveries**.
+5. The first check after a repository is added is silent, so you are not spammed with releases that already existed.
 
-If a check fails because of a rate limit or a network error, Hubrise keeps the previous state and tries again on the next cycle.
+Each repository has its own check health: the UI shows **Check failed** with the last error, and failures back off instead of hammering the platform. Poll runs are recorded and visible on the **Admin** page.
 
 ## Notifications
 
@@ -112,7 +116,9 @@ Everything goes through [Apprise](https://github.com/caronc/apprise), so the sam
 - **Email** — `mailto://`
 - **Everything else** — webhooks, custom JSON and the rest of the [Apprise services](https://github.com/caronc/apprise/wiki)
 
-Add an endpoint under **Notifications**, give it a name, and press **Test** to confirm delivery before relying on it.
+Add an endpoint under **Notifications**, give it a name, and press **Test** to confirm delivery before relying on it. Open the routing button on a repository row to choose **All endpoints**, **Selected endpoints**, or **No notifications** for that project.
+
+Recent deliveries shows queued, delivered and failed messages; failed deliveries can be retried after you fix the endpoint.
 
 ## Configuration
 
@@ -122,8 +128,12 @@ Hubrise reads these environment variables; the Compose file passes them through 
 | :--- | :--- | :--- |
 | `DATABASE_PATH` | `sqlite:///github_monitor.db` | Where the SQLite database lives. Compose sets it to `/app/data/github_monitor.db`, mounted from `./data`. |
 | `TELEGRAM_BOT_TOKEN` | unset | Optional. Enables a shared Telegram bot for everyone on your instance, so users do not have to create their own. |
+| `TELEGRAM_BOT_USERNAME` | `hubrise_bot` | Public username of that bot, used to build the `/start` link in the interface. |
 | `SECRET_KEY` | generated and stored in `/app/data` | Flask session signing key. Set it explicitly if you run more than one instance against the same database. |
+| `HUBRISE_ENCRYPTION_KEY` | generated and stored in `/app/data` | Fernet key used to encrypt platform tokens and Apprise URLs at rest. Back this up with the database; losing it makes stored secrets unreadable. |
 | `COOKIE_SECURE` | `false` | Set to `true` when Hubrise is served over HTTPS so session cookies are only sent over TLS. |
+| `TRUST_PROXY` | `false` | Set to `true` only when exactly one trusted reverse proxy sits in front of Hubrise. Enables `X-Forwarded-*` handling for client IPs and HTTPS. |
+| `MAX_CONTENT_LENGTH` | `1048576` | Maximum request body size in bytes. |
 | `ALLOW_PRIVATE_ENDPOINTS` | `false` | Allows repository instances and Apprise endpoints that resolve to private or loopback addresses. Needed for a LAN Gitea, not recommended for public instances. |
 | `PUID` / `PGID` | `1000` | Owner used for `./data` by the container entrypoint. Change these if your host user has a different UID/GID. |
 
@@ -133,9 +143,27 @@ If you want one bot for the whole instance:
 
 1. Create a bot with [@BotFather](https://t.me/BotFather) and copy its token.
 2. Copy `.env.example` to `.env` and put `TELEGRAM_BOT_TOKEN=<your token>` in it.
-3. Run `docker compose up -d` again.
+3. Set `TELEGRAM_BOT_USERNAME` if your bot is not `@hubrise_bot`.
+4. Run `docker compose up -d` again.
 
 The Notifications page then offers **Hubrise Telegram bot** as an endpoint type; users send `/start` to your bot, paste their chat ID, and they are done.
+
+### Backups and upgrades
+
+Back up the whole `./data` directory, not just the database file. It contains the SQLite database plus `.hubrise_secret` and `.hubrise_encryption_key`; without the encryption key, stored notification endpoints and platform tokens cannot be recovered. Stop the container before copying, or use SQLite's online backup command.
+
+Upgrades run schema migrations automatically at startup. Take a backup first, then pull the new image and recreate the container. The healthcheck reports when the API and database are ready.
+
+## Security
+
+- Passwords use Werkzeug's password hashing; sessions are signed cookies with `HttpOnly`, `SameSite=Lax`, and optional `Secure`.
+- All authenticated state-changing API calls require a CSRF token.
+- Platform tokens and Apprise URLs are encrypted at rest and masked in the API.
+- Apprise endpoints and self-hosted repository hosts pass an SSRF check; private addresses require `ALLOW_PRIVATE_ENDPOINTS=true`.
+- API responses set CSP, frame denial, nosniff, referrer and permissions policies.
+- Login, registration, endpoint tests, repository additions and manual polls are rate-limited per process.
+
+Please report security issues privately rather than opening a public issue.
 
 ## Development
 
@@ -146,11 +174,17 @@ The backend is Flask with SQLAlchemy and SQLite. The interface is a [Svelte 5](h
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
-pip install --no-cache-dir -r requirements.txt
+pip install --no-cache-dir -r requirements-dev.txt
 python app.py                      # http://localhost:5000, Flask dev server
 ```
 
-The database and its tables are created automatically on first run.
+The database and its tables are created automatically on first run. Migrations are idempotent and run at startup.
+
+Run the test suite with:
+
+```bash
+python -m pytest
+```
 
 For a production-style local server, use the same entrypoint as the container:
 
@@ -166,25 +200,28 @@ python app.py
 
 # terminal 2 — UI with hot reload
 cd frontend
-npm install
+npm ci
 npm run dev                        # http://localhost:5173, proxying /api to :5000
 ```
 
-To let Flask serve your local build instead, run `npm run build` in `frontend/` and restart `app.py`. The build is written to `frontend/dist`. If no build exists, Flask falls back to the legacy single-file UI in `templates/index.html`.
+To let Flask serve your local build instead, run `npm run build` in `frontend/` and restart `app.py`. The build is written to `frontend/dist`. If no build exists, Hubrise returns a clear 503 page with build instructions instead of serving a second, stale UI.
+
+Run `npm run check` for Svelte diagnostics.
 
 ### Project layout
 
 ```
 hubrise/
-├── app.py            Flask API, polling worker and notification delivery
-├── serve.py          Waitress entrypoint used by the Docker image
-├── frontend/         Svelte 5 + Vite interface
-├── templates/        Legacy single-file UI, used only when no build exists
-├── assets/           Icon and README screenshots
+├── app.py              Flask API, polling worker, outbox and delivery
+├── secret_store.py     Fernet encryption and masking for secrets
+├── serve.py            Waitress entrypoint used by the Docker image
+├── frontend/           Svelte 5 + Vite interface
+├── tests/              Backend API, routing, encryption and delivery tests
+├── assets/             Icon and README screenshots
 ├── compose.yml
 ├── .env.example
 ├── docker-entrypoint.sh
-└── Dockerfile        Builds the UI, then the Python image
+└── Dockerfile          Builds the UI, then the Python image
 ```
 
 ## Contributing

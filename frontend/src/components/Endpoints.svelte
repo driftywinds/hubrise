@@ -200,7 +200,7 @@
   .dstatus { font-size: 11px; font-weight: 600; letter-spacing: .02em; text-transform: uppercase; border: 1px solid var(--line-strong); border-radius: 999px; padding: 1px 7px; color: var(--text-2); }
   .dstatus.sent { border-color: var(--text); color: var(--text); }
   .dstatus.failed { border-style: dashed; }
-  .derr { color: var(--text-3); font-size: 12px; margin-top: 4px; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .derr { color: var(--text-3); font-size: 12px; margin-top: 4px; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
   .list { margin: 0; padding: 0; border-top: 1px solid var(--line); }
   li { list-style: none; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 4px; border-bottom: 1px solid var(--line); }
   .info { min-width: 0; }

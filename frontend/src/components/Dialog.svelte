@@ -20,7 +20,7 @@
     if (e.key === 'Escape') { answer(false); return; }
     if (e.key !== 'Tab' || !box) return;
     const nodes = [...box.querySelectorAll('button, input, [href], select, textarea, [tabindex]:not([tabindex="-1"])')]
-      .filter((el) => !el.disabled && el.offsetParent !== null);
+      .filter((el) => !el.disabled && el.getClientRects().length > 0);
     if (!nodes.length) return;
     const first = nodes[0], last = nodes[nodes.length - 1];
     if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }

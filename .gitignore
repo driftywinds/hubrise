@@ -11,6 +11,7 @@ tmp/
 !.env.example
 .hubrise_secret
 .hubrise_encryption_key
+.hubrise_scheduler.lock
 frontend/node_modules/
 frontend/dist/
 .pytest_cache/

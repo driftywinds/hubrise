@@ -36,6 +36,7 @@ UI_DIR = next(
      if os.path.isfile(os.path.join(d, 'index.html'))),
     None,
 )
+APP_VERSION = os.getenv('HUBRISE_VERSION', '2.1.0')
 
 # static_url_path='' serves /assets/* and /favicon.svg straight from the build output.
 app = Flask(__name__, static_folder=UI_DIR, static_url_path='')
@@ -75,6 +76,31 @@ def _database_directory():
     if not path or path == ':memory:':
         return _here
     return os.path.dirname(os.path.abspath(path)) or _here
+
+
+_scheduler_lock_handle = None
+
+
+def _acquire_scheduler_lock():
+    """Only one process may run the poller/outbox, even behind multiple WSGI workers."""
+    global _scheduler_lock_handle
+    path = os.path.join(_database_directory(), '.hubrise_scheduler.lock')
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    handle = open(path, 'a+', encoding='utf-8')
+    try:
+        import fcntl
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except ImportError:
+        pass  # Windows/dev: one process is the normal deployment.
+    except OSError:
+        handle.close()
+        return False
+    handle.seek(0)
+    handle.truncate()
+    handle.write(str(os.getpid()))
+    handle.flush()
+    _scheduler_lock_handle = handle
+    return True
 
 
 def _load_secret_key():
@@ -136,9 +162,14 @@ _ALLOW_PRIVATE_ENDPOINTS = os.getenv('ALLOW_PRIVATE_ENDPOINTS', '').lower() in (
 # Apprise schemes that open an HTTP(S)-style connection to the host in the URL. Other
 # schemes (discord://, tgram://, mailto://…) use opaque hosts/tokens rather than DNS.
 _WEB_ENDPOINT_SCHEMES = {
-    'http', 'https', 'json', 'xml', 'form', 'webhook',
-    'ntfy', 'gotify', 'matrix', 'mattermost', 'rocketchat', 'zulip',
+    'http', 'https', 'json', 'jsons', 'xml', 'xmls', 'form', 'forms', 'webhook', 'webhooks',
+    'apprise', 'apprises', 'ntfy', 'ntfys', 'gotify', 'gotifys', 'matrix', 'matrixs',
+    'mattermost', 'mmost', 'mmosts', 'rocketchat', 'rocket', 'rockets', 'zulip',
+    'hassio', 'hassios', 'ncloud', 'nclouds',
+    'mqtt', 'mqtts',
 }
+# Transports that execute or signal local processes instead of making a network request.
+_LOCAL_ENDPOINT_SCHEMES = {'file', 'dbus', 'gnome', 'macosx', 'windows'}
 
 
 def _utcnow_naive():
@@ -239,7 +270,7 @@ def _security_headers(response):
     response.headers.setdefault(
         'Content-Security-Policy',
         "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-        "img-src 'self' data: https:; font-src 'self'; connect-src 'self'; "
+        "img-src 'self' data: https:; font-src 'self' data:; connect-src 'self'; "
         "frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'",
     )
     if app.config.get('SESSION_COOKIE_SECURE'):
@@ -258,6 +289,13 @@ def request_too_large(_error):
 def not_found(_error):
     if request.path.startswith('/api/'):
         return jsonify({'error': 'Not found'}), 404
+    return _error
+
+
+@app.errorhandler(405)
+def method_not_allowed(_error):
+    if request.path.startswith('/api/'):
+        return jsonify({'error': 'Method not allowed'}), 405
     return _error
 
 
@@ -296,15 +334,21 @@ def _host_is_safe(host):
 
 
 def _web_url_is_safe(url):
-    """SSRF guard for Apprise endpoints that fetch a host over HTTP(S)."""
+    """SSRF guard for Apprise endpoints. Rejects local transports and private hosts."""
     try:
         parsed = urllib.parse.urlparse(url)
     except ValueError:
         return False
     scheme = (parsed.scheme or '').lower()
-    if scheme not in _WEB_ENDPOINT_SCHEMES:
-        return True
-    return bool(parsed.hostname) and _host_is_safe(parsed.hostname)
+    if scheme in _LOCAL_ENDPOINT_SCHEMES:
+        return False
+    host = parsed.hostname
+    if scheme in _WEB_ENDPOINT_SCHEMES:
+        return bool(host) and _host_is_safe(host)
+    # Opaque Apprise hosts (webhook IDs, bot tokens) have no dot; hostnames and IPs do.
+    if host and ('.' in host or ':' in host or host.lower() == 'localhost'):
+        return _host_is_safe(host)
+    return True
 
 # Database Models
 class User(db.Model):
@@ -596,7 +640,7 @@ class GitHubAPI:
         try:
             resp = requests.get(url, headers=headers, timeout=10, allow_redirects=False)
             return resp.status_code == 200
-        except:
+        except requests.exceptions.RequestException:
             return False
 
 github_api = GitHubAPI()
@@ -751,7 +795,7 @@ class GitLabAPI:
         try:
             resp = requests.get(url, headers=headers, timeout=10, allow_redirects=False)
             return resp.status_code == 200
-        except:
+        except requests.exceptions.RequestException:
             return False
 
 
@@ -989,7 +1033,7 @@ class GiteaCompatibleAPI:
         try:
             resp = requests.get(url, headers=headers, timeout=10, allow_redirects=False)
             return resp.status_code == 200
-        except:
+        except requests.exceptions.RequestException:
             return False
 
 
@@ -1038,6 +1082,8 @@ class MonitoringService:
 
     def stop(self):
         self.running = False
+        if self.thread and self.thread is not threading.current_thread():
+            self.thread.join(timeout=5)
 
     def run_once(self, force=False):
         """Run one poll. Returns stats, or None when another poll is already running."""
@@ -1057,6 +1103,8 @@ class MonitoringService:
                     run.releases_found = stats['releases']
                     run.notifications_queued = stats['queued']
                     run.finished_at = _utcnow_naive()
+                    db.session.commit()
+                    PollRun.query.filter(PollRun.started_at < _utcnow_naive() - timedelta(days=30)).delete(synchronize_session=False)
                     db.session.commit()
                     return stats
                 except Exception as exc:
@@ -1089,11 +1137,20 @@ class MonitoringService:
     def _monitor_loop(self):
         while self.running:
             try:
-                self.run_once()
+                if self._has_due_repositories():
+                    self.run_once()
             except Exception as e:
                 print(f"Monitor error: {e}")
             # Check every 30s so newly-added or backed-off repositories become due promptly.
             time.sleep(30)
+
+    def _has_due_repositories(self):
+        with app.app_context():
+            now = _utcnow_naive()
+            return any(
+                not repo.next_check_at or _as_naive_utc(repo.next_check_at) <= now
+                for repo in Repository.query.all()
+            )
 
     def _poll_interval_minutes(self):
         config = Config.query.filter_by(key='polling_interval').first()
@@ -1112,6 +1169,10 @@ class MonitoringService:
         return min(360, max(base_minutes, base_minutes * (2 ** min(max(failures, 1), 5))))
 
     def _fetch_latest(self, repo, include_prereleases):
+        if repo.instance_url:
+            host = urllib.parse.urlparse(f'//{repo.instance_url}').hostname
+            if not host or not _host_is_safe(host):
+                raise ValueError('The repository instance now resolves to a blocked address')
         api_handler = get_api_handler(repo.platform)
         if repo.platform == 'github':
             latest = api_handler.get_latest_release(
@@ -1418,6 +1479,7 @@ class DeliveryWorker:
         self._started = False
         self._thread = None
         self._lock = threading.Lock()
+        self._last_cleanup = 0
 
     def start(self):
         with self._lock:
@@ -1431,6 +1493,8 @@ class DeliveryWorker:
         with self._lock:
             self._started = False
             self._wake.set()
+        if self._thread and self._thread is not threading.current_thread():
+            self._thread.join(timeout=5)
 
     def wake(self):
         self._wake.set()
@@ -1458,6 +1522,14 @@ class DeliveryWorker:
         sent = failed = retried = 0
         with app.app_context():
             now = _utcnow_naive()
+            if time.time() - self._last_cleanup > 3600:
+                self._last_cleanup = time.time()
+                cutoff = now - timedelta(days=30)
+                NotificationDelivery.query.filter(
+                    NotificationDelivery.created_at < cutoff,
+                    NotificationDelivery.status.in_(('sent', 'failed')),
+                ).delete(synchronize_session=False)
+                db.session.commit()
             rows = NotificationDelivery.query.filter(
                 NotificationDelivery.status == 'pending',
                 NotificationDelivery.next_attempt_at <= now,
@@ -1604,7 +1676,7 @@ def healthz():
     """Liveness/readiness probe for Docker and reverse proxies."""
     try:
         db.session.execute(db.text('SELECT 1'))
-        return jsonify({'status': 'ok'})
+        return jsonify({'status': 'ok', 'version': APP_VERSION})
     except Exception:
         return jsonify({'status': 'unavailable'}), 503
 
@@ -1894,7 +1966,7 @@ def repositories():
             last_check_ok=not bool(initial_error),
             last_error=initial_error,
             last_error_at=_utcnow_naive() if initial_error else None,
-            next_check_at=_utcnow_naive(),
+            next_check_at=_utcnow_naive() + timedelta(minutes=60),
             notify_mode='all',
         )
         db.session.add(repo)
@@ -2331,7 +2403,7 @@ def debug_repo(repo_id):
             }
 
             try:
-                resp = requests.get(api_url, timeout=30)
+                resp = requests.get(api_url, timeout=30, allow_redirects=False)
                 result['api_test']['http_status'] = resp.status_code
                 result['api_test']['headers_received'] = dict(resp.headers)
 
@@ -2407,7 +2479,7 @@ def debug_repo(repo_id):
                 if token:
                     headers['Authorization'] = f'token {token}'
 
-                resp = requests.get(api_url, headers=headers, timeout=30)
+                resp = requests.get(api_url, headers=headers, timeout=30, allow_redirects=False)
                 result['api_test']['http_status'] = resp.status_code
                 result['api_test']['headers_received'] = dict(resp.headers)
 
@@ -2562,6 +2634,11 @@ def admin_user_manage(user_id):
             db.session.commit()
         return jsonify({'message': 'User deleted'})
 
+@app.route('/api/version')
+def version():
+    return jsonify({'version': APP_VERSION})
+
+
 @app.route('/api/config/registrations-enabled', methods=['GET'])
 def get_registrations_enabled():
     """Public endpoint to check whether account creation is available."""
@@ -2694,8 +2771,11 @@ def bootstrap():
     if getattr(app, '_hubrise_bootstrapped', False):
         return
     init_database()
-    monitor_service.start()
-    delivery_worker.start()
+    if _acquire_scheduler_lock():
+        monitor_service.start()
+        delivery_worker.start()
+    else:
+        print('Scheduler is already running in another process; this worker will serve requests only.')
     app._hubrise_bootstrapped = True
     print("Starting Hubrise Release Monitor...")
 
