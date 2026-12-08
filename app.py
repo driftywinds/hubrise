@@ -10,8 +10,12 @@ import time
 import requests
 import os
 import re
+import sqlite3
 import urllib.parse
 from functools import wraps
+
+from sqlalchemy import event, text
+from sqlalchemy.engine import Engine
 
 # The Svelte UI is built into static files (see frontend/). In Docker they live in
 # /app/frontend_dist; for local dev run `npm run build` in frontend/ to create frontend/dist.
@@ -28,6 +32,7 @@ app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE='Lax',
     SESSION_COOKIE_SECURE=os.getenv('COOKIE_SECURE', '').lower() in ('1', 'true', 'yes', 'on'),
+    MAX_CONTENT_LENGTH=int(os.getenv('MAX_CONTENT_LENGTH', str(1024 * 1024))),
 )
 
 # Configuration
@@ -85,6 +90,21 @@ def _load_secret_key():
 app.config['SECRET_KEY'] = _load_secret_key()
 
 db = SQLAlchemy(app)
+
+
+@event.listens_for(Engine, 'connect')
+def _sqlite_connection_pragmas(dbapi_connection, _connection_record):
+    """Make SQLite safe for a web process plus background pollers."""
+    if not isinstance(dbapi_connection, sqlite3.Connection):
+        return
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute('PRAGMA foreign_keys=ON')
+        cursor.execute('PRAGMA busy_timeout=5000')
+        cursor.execute('PRAGMA journal_mode=WAL')
+        cursor.execute('PRAGMA synchronous=NORMAL')
+    finally:
+        cursor.close()
 
 
 # ── Shared helpers ─────────────────────────────────────────────────────────────
@@ -169,51 +189,129 @@ def _web_url_is_safe(url):
 class User(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     username = db.Column(db.String(80), unique=True, nullable=False)
-    password = db.Column(db.String(200), nullable=False)
-    is_admin = db.Column(db.Boolean, default=False)
-    created_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
+    password = db.Column(db.String(255), nullable=False)
+    is_admin = db.Column(db.Boolean, default=False, nullable=False)
+    # Bumped whenever credentials/privileges change so old session cookies stop working.
+    session_version = db.Column(db.Integer, default=0, nullable=False)
+    theme = db.Column(db.String(12), default='system', nullable=False)
+    hour24 = db.Column(db.Boolean, default=False, nullable=False)
+    created_at = db.Column(db.DateTime, default=_utcnow_naive)
     repositories = db.relationship('Repository', backref='user', lazy=True, cascade='all, delete-orphan')
     apprise_endpoints = db.relationship('AppriseEndpoint', backref='user', lazy=True, cascade='all, delete-orphan')
+    deliveries = db.relationship('NotificationDelivery', backref='user', lazy=True, cascade='all, delete-orphan')
+
+
+repository_endpoints = db.Table(
+    'repository_endpoint',
+    db.Column('repository_id', db.Integer, db.ForeignKey('repository.id', ondelete='CASCADE'), primary_key=True),
+    db.Column('endpoint_id', db.Integer, db.ForeignKey('apprise_endpoint.id', ondelete='CASCADE'), primary_key=True),
+)
+
 
 class Repository(db.Model):
+    __table_args__ = (
+        db.Index('ix_repository_user', 'user_id'),
+        db.Index('ix_repository_due', 'next_check_at'),
+    )
+
     id = db.Column(db.Integer, primary_key=True)
     user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
     repo_url = db.Column(db.String(500), nullable=False)
     repo_owner = db.Column(db.String(200), nullable=False)
     repo_name = db.Column(db.String(200), nullable=False)
-    platform = db.Column(db.String(20), default='github')
+    platform = db.Column(db.String(20), default='github', nullable=False)
     instance_url = db.Column(db.String(500))
-    latest_release = db.Column(db.String(100))
+    latest_release = db.Column(db.String(255))
     latest_release_url = db.Column(db.String(500))
     latest_release_published_at = db.Column(db.DateTime)
     latest_release_body = db.Column(db.Text)
-    notify_pre_releases = db.Column(db.Boolean, default=False)
-    initialized = db.Column(db.Boolean, default=False)
+    notify_pre_releases = db.Column(db.Boolean, default=False, nullable=False)
+    # all = every endpoint; selected = only linked endpoints; none = no notifications
+    notify_mode = db.Column(db.String(10), default='all', nullable=False)
+    initialized = db.Column(db.Boolean, default=False, nullable=False)
     last_checked = db.Column(db.DateTime)
-    added_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
+    last_check_ok = db.Column(db.Boolean)
+    last_error = db.Column(db.Text)
+    last_error_at = db.Column(db.DateTime)
+    consecutive_failures = db.Column(db.Integer, default=0, nullable=False)
+    next_check_at = db.Column(db.DateTime)
+    check_interval_minutes = db.Column(db.Integer)
+    added_at = db.Column(db.DateTime, default=_utcnow_naive)
+    endpoints = db.relationship(
+        'AppriseEndpoint', secondary=repository_endpoints, lazy='selectin',
+        backref=db.backref('repositories', lazy='selectin'),
+    )
+
 
 class AppriseEndpoint(db.Model):
+    __table_args__ = (db.Index('ix_endpoint_user', 'user_id'),)
+
     id = db.Column(db.Integer, primary_key=True)
     user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
-    endpoint = db.Column(db.String(500), nullable=False)
+    # Encrypted at rest (enc:v1:...); never returned in plaintext by the API.
+    endpoint = db.Column(db.Text, nullable=False)
     name = db.Column(db.String(100))
-    added_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
+    added_at = db.Column(db.DateTime, default=_utcnow_naive)
+
 
 class Config(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     key = db.Column(db.String(100), unique=True, nullable=False)
     value = db.Column(db.String(500))
 
+
 class PlatformToken(db.Model):
     __tablename__ = 'github_token'
+    __table_args__ = (db.Index('ix_token_platform_instance', 'platform', 'instance_url'),)
+
     id = db.Column(db.Integer, primary_key=True)
     platform = db.Column(db.String(20), nullable=False, default='github')
-    token = db.Column(db.String(500), nullable=False)
+    # Encrypted at rest (enc:v1:...).
+    token = db.Column(db.Text, nullable=False)
     label = db.Column(db.String(100))
     instance_url = db.Column(db.String(500))
     last_used = db.Column(db.DateTime)
     rate_limit_remaining = db.Column(db.Integer, default=60)
     rate_limit_reset = db.Column(db.DateTime)
+
+
+class NotificationDelivery(db.Model):
+    __table_args__ = (
+        db.Index('ix_delivery_user_created', 'user_id', 'created_at'),
+        db.Index('ix_delivery_due', 'status', 'next_attempt_at'),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
+    repo_id = db.Column(db.Integer, db.ForeignKey('repository.id', ondelete='CASCADE'))
+    endpoint_id = db.Column(db.Integer, db.ForeignKey('apprise_endpoint.id', ondelete='SET NULL'))
+    dedupe_key = db.Column(db.String(300), unique=True, nullable=False)
+    repo_name = db.Column(db.String(300))
+    endpoint_name = db.Column(db.String(100))
+    release_tag = db.Column(db.String(255))
+    release_url = db.Column(db.String(500))
+    title = db.Column(db.String(500))
+    body = db.Column(db.Text)
+    body_format = db.Column(db.String(20), default='text')
+    status = db.Column(db.String(12), default='pending', nullable=False)
+    attempts = db.Column(db.Integer, default=0, nullable=False)
+    next_attempt_at = db.Column(db.DateTime)
+    last_error = db.Column(db.Text)
+    created_at = db.Column(db.DateTime, default=_utcnow_naive)
+    sent_at = db.Column(db.DateTime)
+
+
+class PollRun(db.Model):
+    __table_args__ = (db.Index('ix_poll_started', 'started_at'),)
+
+    id = db.Column(db.Integer, primary_key=True)
+    started_at = db.Column(db.DateTime, default=_utcnow_naive)
+    finished_at = db.Column(db.DateTime)
+    status = db.Column(db.String(12), default='running', nullable=False)
+    repos_checked = db.Column(db.Integer, default=0, nullable=False)
+    releases_found = db.Column(db.Integer, default=0, nullable=False)
+    notifications_queued = db.Column(db.Integer, default=0, nullable=False)
+    error = db.Column(db.Text)
 
 # GitHub API Handler
 class GitHubAPI:
@@ -1847,78 +1945,107 @@ def get_registrations_enabled():
     enabled = config.value == 'true' if config else True
     return jsonify({'enabled': enabled})
 
+def _table_columns(conn, table):
+    return {row[1] for row in conn.execute(text(f'PRAGMA table_info({table})')).fetchall()}
+
+
+def _add_column(conn, table, column, ddl):
+    if column not in _table_columns(conn, table):
+        conn.execute(text(f'ALTER TABLE {table} ADD COLUMN {ddl}'))
+
+
+def _dedupe_repositories(conn):
+    """Collapse legacy logical duplicates before adding the unique expression index."""
+    rows = conn.execute(text(
+        'SELECT id, user_id, platform, repo_owner, repo_name, COALESCE(instance_url, \'\'), '
+        'latest_release, latest_release_url, latest_release_body, latest_release_published_at, '
+        'notify_pre_releases, last_checked FROM repository ORDER BY id'
+    )).fetchall()
+    keep = {}
+    for row in rows:
+        key = (row[1], row[2], (row[3] or '').lower(), (row[4] or '').lower(), (row[5] or '').lower())
+        current = keep.get(key)
+        if current is None:
+            keep[key] = list(row)
+            continue
+        # Preserve the newest/richest release metadata and the most permissive flag.
+        if row[11] and (not current[11] or row[11] > current[11]):
+            current[6:10] = row[6:10]
+            conn.execute(text(
+                'UPDATE repository SET latest_release = :release, latest_release_url = :url, '
+                'latest_release_body = :body, latest_release_published_at = :published WHERE id = :id'
+            ), {
+                'release': current[6], 'url': current[7], 'body': current[8],
+                'published': current[9], 'id': current[0],
+            })
+        current[10] = int(bool(current[10]) or bool(row[10]))
+        conn.execute(text('UPDATE repository SET notify_pre_releases = :flag WHERE id = :id'),
+                     {'flag': current[10], 'id': current[0]})
+        conn.execute(text('DELETE FROM repository WHERE id = :id'), {'id': row[0]})
+    conn.commit()
+
+
 def init_database():
-    """Create the schema, run lightweight migrations and seed default settings."""
+    """Create the schema, run idempotent migrations, and seed default settings."""
     with app.app_context():
         db.create_all()
 
-        try:
-            from sqlalchemy import text
-            with db.engine.connect() as conn:
-                result = conn.execute(text("PRAGMA table_info(repository)")).fetchall()
-                columns = [row[1] for row in result]
+        with db.engine.connect() as conn:
+            # User/session preferences and revocation.
+            _add_column(conn, 'user', 'session_version', 'session_version INTEGER DEFAULT 0')
+            _add_column(conn, 'user', 'theme', "theme VARCHAR(12) DEFAULT 'system'")
+            _add_column(conn, 'user', 'hour24', 'hour24 BOOLEAN DEFAULT 0')
 
-                if 'latest_release_body' not in columns:
-                    print("Migrating database: Adding latest_release_body column...")
-                    conn.execute(text("ALTER TABLE repository ADD COLUMN latest_release_body TEXT"))
-                    conn.commit()
+            # Repository health, scheduling, and routing.
+            _add_column(conn, 'repository', 'latest_release_body', 'latest_release_body TEXT')
+            _add_column(conn, 'repository', 'notify_pre_releases', 'notify_pre_releases BOOLEAN DEFAULT 0')
+            _add_column(conn, 'repository', 'initialized', 'initialized BOOLEAN DEFAULT 0')
+            _add_column(conn, 'repository', 'latest_release_published_at', 'latest_release_published_at DATETIME')
+            _add_column(conn, 'repository', 'platform', "platform VARCHAR(20) DEFAULT 'github'")
+            _add_column(conn, 'repository', 'instance_url', 'instance_url VARCHAR(500)')
+            _add_column(conn, 'repository', 'notify_mode', "notify_mode VARCHAR(10) DEFAULT 'all'")
+            _add_column(conn, 'repository', 'last_check_ok', 'last_check_ok BOOLEAN')
+            _add_column(conn, 'repository', 'last_error', 'last_error TEXT')
+            _add_column(conn, 'repository', 'last_error_at', 'last_error_at DATETIME')
+            _add_column(conn, 'repository', 'consecutive_failures', 'consecutive_failures INTEGER DEFAULT 0')
+            _add_column(conn, 'repository', 'next_check_at', 'next_check_at DATETIME')
+            _add_column(conn, 'repository', 'check_interval_minutes', 'check_interval_minutes INTEGER')
 
-                if 'notify_pre_releases' not in columns:
-                    print("Migrating database: Adding notify_pre_releases column...")
-                    conn.execute(text("ALTER TABLE repository ADD COLUMN notify_pre_releases BOOLEAN DEFAULT 0"))
-                    conn.commit()
+            # Token metadata from older releases.
+            _add_column(conn, 'github_token', 'platform', "platform VARCHAR(20) DEFAULT 'github'")
+            _add_column(conn, 'github_token', 'label', 'label VARCHAR(100)')
+            _add_column(conn, 'github_token', 'instance_url', 'instance_url VARCHAR(500)')
 
-                if 'initialized' not in columns:
-                    print("Migrating database: Adding initialized column...")
-                    conn.execute(text("ALTER TABLE repository ADD COLUMN initialized BOOLEAN DEFAULT 0"))
-                    # Existing rows have already been observed; the next tag change is news.
-                    conn.execute(text("UPDATE repository SET initialized = 1"))
-                    conn.commit()
+            conn.execute(text("UPDATE user SET session_version = 0 WHERE session_version IS NULL"))
+            conn.execute(text("UPDATE user SET theme = 'system' WHERE theme IS NULL"))
+            conn.execute(text("UPDATE user SET hour24 = 0 WHERE hour24 IS NULL"))
+            conn.execute(text("UPDATE repository SET notify_mode = 'all' WHERE notify_mode IS NULL"))
+            conn.execute(text("UPDATE repository SET consecutive_failures = 0 WHERE consecutive_failures IS NULL"))
+            conn.execute(text("UPDATE repository SET initialized = 1 WHERE initialized IS NULL"))
+            conn.execute(text("UPDATE repository SET platform = 'github' WHERE platform IS NULL"))
+            conn.execute(text("UPDATE github_token SET platform = 'github' WHERE platform IS NULL"))
+            conn.execute(text("UPDATE github_token SET label = 'GitHub Token' WHERE label IS NULL"))
+            conn.execute(text("UPDATE repository SET instance_url = 'demo.gitea.com' WHERE platform = 'gitea' AND instance_url IS NULL"))
+            conn.commit()
 
-                if 'latest_release_published_at' not in columns:
-                    conn.execute(text("ALTER TABLE repository ADD COLUMN latest_release_published_at DATETIME"))
-                    conn.commit()
+            _dedupe_repositories(conn)
 
-                if 'platform' not in columns:
-                    print("Migrating database: Adding platform column...")
-                    conn.execute(text("ALTER TABLE repository ADD COLUMN platform VARCHAR(20) DEFAULT 'github'"))
-                    conn.commit()
+            # SQLite treats NULLs as distinct in UNIQUE constraints, so use an expression index.
+            conn.execute(text(
+                'CREATE UNIQUE INDEX IF NOT EXISTS ux_repository_identity ON repository '
+                '(user_id, platform, lower(repo_owner), lower(repo_name), COALESCE(lower(instance_url), \'\'))'
+            ))
+            conn.execute(text('CREATE INDEX IF NOT EXISTS ix_repository_user ON repository (user_id)'))
+            conn.execute(text('CREATE INDEX IF NOT EXISTS ix_repository_due ON repository (next_check_at)'))
+            conn.execute(text('CREATE INDEX IF NOT EXISTS ix_endpoint_user ON apprise_endpoint (user_id)'))
+            conn.execute(text('CREATE INDEX IF NOT EXISTS ix_token_platform_instance ON github_token (platform, instance_url)'))
+            conn.execute(text('CREATE INDEX IF NOT EXISTS ix_delivery_user_created ON notification_delivery (user_id, created_at)'))
+            conn.execute(text('CREATE INDEX IF NOT EXISTS ix_delivery_due ON notification_delivery (status, next_attempt_at)'))
+            conn.execute(text('PRAGMA user_version = 3'))
+            conn.commit()
 
-                if 'instance_url' not in columns:
-                    print("Migrating database: Adding instance_url column...")
-                    conn.execute(text("ALTER TABLE repository ADD COLUMN instance_url VARCHAR(500)"))
-                    conn.commit()
-
-                # Older Gitea rows may have relied on the old implicit demo.gitea.com instance.
-                conn.execute(text("UPDATE repository SET instance_url = 'demo.gitea.com' WHERE platform = 'gitea' AND instance_url IS NULL"))
-                conn.commit()
-
-                result = conn.execute(text("PRAGMA table_info(github_token)")).fetchall()
-                columns = [row[1] for row in result]
-
-                if 'platform' not in columns:
-                    print("Migrating database: Adding platform column to github_token...")
-                    conn.execute(text("ALTER TABLE github_token ADD COLUMN platform VARCHAR(20) DEFAULT 'github'"))
-                    conn.execute(text("UPDATE github_token SET platform = 'github' WHERE platform IS NULL"))
-                    conn.commit()
-
-                if 'label' not in columns:
-                    print("Migrating database: Adding label column to github_token...")
-                    conn.execute(text("ALTER TABLE github_token ADD COLUMN label VARCHAR(100)"))
-                    conn.execute(text("UPDATE github_token SET label = 'GitHub Token' WHERE label IS NULL"))
-                    conn.commit()
-
-                if 'instance_url' not in columns:
-                    print("Migrating database: Adding instance_url column to github_token...")
-                    conn.execute(text("ALTER TABLE github_token ADD COLUMN instance_url VARCHAR(500)"))
-                    conn.commit()
-        except Exception as e:
-            print(f"Migration check: {e}")
-
-        # Set default polling interval
         if not Config.query.filter_by(key='polling_interval').first():
             db.session.add(Config(key='polling_interval', value='60'))
-        # Set default registrations enabled
         if not Config.query.filter_by(key='registrations_enabled').first():
             db.session.add(Config(key='registrations_enabled', value='true'))
         db.session.commit()
