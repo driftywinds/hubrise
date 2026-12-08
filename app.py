@@ -443,6 +443,17 @@ def _decrypt_token_record(record):
         return None
 
 
+def _use_token_record(record):
+    plaintext = _decrypt_token_record(record)
+    if plaintext:
+        record.last_used = _utcnow_naive()
+        try:
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+    return plaintext
+
+
 def _safe_mask_endpoint(value):
     try:
         return mask_endpoint(secret_store.decrypt(value))
@@ -479,7 +490,7 @@ class GitHubAPI:
             reset_at = _as_naive_utc(token.rate_limit_reset)
             if (token.rate_limit_remaining or 0) > 0 or (reset_at and reset_at < now):
                 self.current_token_index = idx
-                return _decrypt_token_record(token)
+                return _use_token_record(token)
 
         return None
 
@@ -616,7 +627,7 @@ class GitLabAPI:
             reset_at = _as_naive_utc(token.rate_limit_reset)
             if (token.rate_limit_remaining or 0) > 0 or (reset_at and reset_at < now):
                 self.current_token_index = idx
-                return _decrypt_token_record(token)
+                return _use_token_record(token)
 
         return None
 
@@ -769,10 +780,16 @@ def _tag_is_prerelease(tag):
 def _split_repository_url(repo_url):
     """Return (host, port, raw path parts) for a pasted repository URL. A missing scheme is assumed https."""
     parsed = urllib.parse.urlparse(repo_url if '//' in repo_url else f'https://{repo_url}')
+    if (parsed.scheme or '').lower() not in ('http', 'https'):
+        raise ValueError('Repository URLs must use http or https')
+    if parsed.username or parsed.password:
+        raise ValueError('Repository URLs must not contain credentials')
     try:
         port = parsed.port
-    except ValueError:
-        port = None
+    except ValueError as exc:
+        raise ValueError('Invalid port in repository URL') from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError('Port must be between 1 and 65535')
     parts = [part for part in parsed.path.strip('/').split('/') if part]
     return (parsed.hostname or '').lower(), port, parts
 
@@ -847,7 +864,7 @@ class GiteaCompatibleAPI:
             reset_at = _as_naive_utc(token.rate_limit_reset)
             if (token.rate_limit_remaining or 0) > 0 or (reset_at and reset_at < now):
                 self.current_token_index = idx
-                return _decrypt_token_record(token)
+                return _use_token_record(token)
 
         return None
 
@@ -1748,7 +1765,11 @@ def update_preferences():
 @login_required
 def repositories():
     if request.method == 'GET':
-        repos = Repository.query.filter_by(user_id=session['user_id']).all()
+        query = Repository.query.filter_by(user_id=session['user_id'])
+        limit = request.args.get('limit', type=int)
+        if limit is not None:
+            query = query.offset(max(request.args.get('offset', 0, type=int) or 0, 0)).limit(min(max(limit, 1), 500))
+        repos = query.all()
         return jsonify([{
             'id': r.id,
             'repo_url': r.repo_url,
@@ -1783,7 +1804,10 @@ def repositories():
         if requested_platform and requested_platform not in ('github', 'gitlab', 'codeberg', 'gitea', 'forgejo'):
             return jsonify({'error': 'Invalid platform'}), 400
 
-        repo_host, repo_port, raw_parts = _split_repository_url(repo_url)
+        try:
+            repo_host, repo_port, raw_parts = _split_repository_url(repo_url)
+        except ValueError as exc:
+            return jsonify({'error': str(exc)}), 400
         if not repo_url or not repo_host:
             return jsonify({'error': 'Invalid repository URL'}), 400
 
@@ -1888,7 +1912,9 @@ def toggle_pre_releases(repo_id):
     data = _json_dict()
     if data is None:
         return jsonify({'error': 'Invalid JSON body'}), 400
-    repo.notify_pre_releases = bool(data.get('enabled', False))
+    if not isinstance(data.get('enabled'), bool):
+        return jsonify({'error': 'enabled must be true or false'}), 400
+    repo.notify_pre_releases = data['enabled']
     db.session.commit()
     
     return jsonify({'message': 'Pre-release setting updated', 'notify_pre_releases': repo.notify_pre_releases})
@@ -1940,6 +1966,8 @@ def repository_routing(repo_id):
         return jsonify({'error': "mode must be 'all', 'selected', or 'none'"}), 400
     endpoint_ids = data.get('endpoint_ids', [])
     if not isinstance(endpoint_ids, list) or any(not isinstance(value, int) for value in endpoint_ids):
+        return jsonify({'error': 'endpoint_ids must be a list of integers'}), 400
+    if endpoint_ids and any(isinstance(value, bool) for value in endpoint_ids):
         return jsonify({'error': 'endpoint_ids must be a list of integers'}), 400
     endpoint_ids = list(dict.fromkeys(endpoint_ids))
     if len(endpoint_ids) > 100:
@@ -2008,7 +2036,11 @@ def retry_notification_delivery(delivery_id):
 @login_required
 def apprise_endpoints():
     if request.method == 'GET':
-        endpoints = AppriseEndpoint.query.filter_by(user_id=session['user_id']).all()
+        query = AppriseEndpoint.query.filter_by(user_id=session['user_id'])
+        limit = request.args.get('limit', type=int)
+        if limit is not None:
+            query = query.offset(max(request.args.get('offset', 0, type=int) or 0, 0)).limit(min(max(limit, 1), 500))
+        endpoints = query.all()
         return jsonify([{
             'id': e.id,
             'endpoint': _safe_mask_endpoint(e.endpoint),
@@ -2108,7 +2140,8 @@ def admin_config():
         data = _json_dict()
         if data is None:
             return jsonify({'error': 'Invalid JSON body'}), 400
-        
+
+        updates = {}
         if 'polling_interval' in data:
             try:
                 interval = int(data['polling_interval'])
@@ -2116,27 +2149,20 @@ def admin_config():
                 return jsonify({'error': 'Polling interval must be a whole number of minutes'}), 400
             if interval < 1 or interval > 10080:
                 return jsonify({'error': 'Interval must be between 1 and 10080 minutes'}), 400
-            
-            config = Config.query.filter_by(key='polling_interval').first()
-            if config:
-                config.value = str(interval)
-            else:
-                config = Config(key='polling_interval', value=str(interval))
-                db.session.add(config)
-            db.session.commit()
-        
+            updates['polling_interval'] = str(interval)
+
         if 'registrations_enabled' in data:
             if not isinstance(data['registrations_enabled'], bool):
                 return jsonify({'error': 'registrations_enabled must be true or false'}), 400
-            enabled = 'true' if data['registrations_enabled'] else 'false'
-            config = Config.query.filter_by(key='registrations_enabled').first()
+            updates['registrations_enabled'] = 'true' if data['registrations_enabled'] else 'false'
+
+        for key, value in updates.items():
+            config = Config.query.filter_by(key=key).first()
             if config:
-                config.value = enabled
+                config.value = value
             else:
-                config = Config(key='registrations_enabled', value=enabled)
-                db.session.add(config)
-            db.session.commit()
-        
+                db.session.add(Config(key=key, value=value))
+        db.session.commit()
         return jsonify({'message': 'Config updated'})
 
 @app.route('/api/admin/tokens', methods=['POST', 'DELETE'])
@@ -2157,6 +2183,10 @@ def admin_tokens():
 
         if not token:
             return jsonify({'error': 'Token required'}), 400
+        if len(token) > 500:
+            return jsonify({'error': 'Token is too long'}), 400
+        if len(label) > 100:
+            return jsonify({'error': 'Label must be 100 characters or fewer'}), 400
 
         if platform not in ('github', 'gitlab') + GITEA_COMPATIBLE_PLATFORMS:
             return jsonify({'error': 'Invalid platform. Supported: github, gitlab, codeberg, gitea, forgejo'}), 400
@@ -2218,7 +2248,7 @@ def admin_tokens():
         if data is None:
             return jsonify({'error': 'Invalid JSON body'}), 400
         token_id = data.get('id')
-        token = db.session.get(PlatformToken, token_id) if isinstance(token_id, int) else None
+        token = db.session.get(PlatformToken, token_id) if isinstance(token_id, int) and not isinstance(token_id, bool) else None
         if token:
             db.session.delete(token)
             db.session.commit()
@@ -2423,14 +2453,16 @@ def debug_repo(repo_id):
 @admin_required
 def admin_users():
     if request.method == 'GET':
-        users = User.query.all()
+        users = User.query.order_by(User.id).all()
+        repo_counts = dict(db.session.query(Repository.user_id, db.func.count()).group_by(Repository.user_id).all())
+        endpoint_counts = dict(db.session.query(AppriseEndpoint.user_id, db.func.count()).group_by(AppriseEndpoint.user_id).all())
         return jsonify([{
             'id': u.id,
             'username': u.username,
             'is_admin': u.is_admin,
             'created_at': u.created_at.isoformat() if u.created_at else None,
-            'repo_count': len(u.repositories),
-            'endpoint_count': len(u.apprise_endpoints)
+            'repo_count': repo_counts.get(u.id, 0),
+            'endpoint_count': endpoint_counts.get(u.id, 0)
         } for u in users])
     
     elif request.method == 'POST':
