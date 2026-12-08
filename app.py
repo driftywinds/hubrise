@@ -3,6 +3,7 @@ from flask_sqlalchemy import SQLAlchemy
 from werkzeug.security import generate_password_hash, check_password_hash
 from datetime import datetime, timezone, timedelta
 import ipaddress
+import hashlib
 import secrets
 import socket
 import threading
@@ -983,15 +984,18 @@ class MonitoringService:
                         if fetched_at:
                             repo.latest_release_published_at = fetched_at
                         repo.initialized = True
-                        repo.last_checked = datetime.now(timezone.utc)
+                        repo.last_checked = _utcnow_naive()
+                        queued = 0
+                        if was_initialized and not is_older:
+                            queued = self._queue_notifications(repo, latest)
                         db.session.commit()
+                        if queued:
+                            delivery_worker.wake()
 
                         # The very first observation of a repository is a baseline, not news.
                         # After that, a transition from "no release" to a release is genuinely new.
                         # Ignore older releases too: turning pre-releases off (or a deleted
                         # release) must not announce an old tag as if it just shipped.
-                        if was_initialized and not is_older:
-                            self._send_notifications(repo, latest)
                     else:
                         # Same release tag — always refresh body/URL to ensure
                         # data is current (covers case where initial fetch stored
@@ -1006,10 +1010,10 @@ class MonitoringService:
                         if fetched_at and (not repo.latest_release_published_at or fetched_at > _as_naive_utc(repo.latest_release_published_at)):
                             repo.latest_release_published_at = fetched_at
                         repo.initialized = True
-                        repo.last_checked = datetime.now(timezone.utc)
+                        repo.last_checked = _utcnow_naive()
                         db.session.commit()
                 else:
-                    repo.last_checked = datetime.now(timezone.utc)
+                    repo.last_checked = _utcnow_naive()
                     db.session.commit()
 
                 time.sleep(1)  # Rate limiting between repos
@@ -1041,64 +1045,62 @@ class MonitoringService:
                 return None
         return endpoint_str
 
-    def _send_notifications(self, repo, release_info):
-        user = db.session.get(User, repo.user_id)
-        if not user:
-            return
-        endpoints = _endpoints_for_repository(repo)
-    
-        # Build display name based on platform
-        if repo.platform == 'gitlab':
-            display_name = repo.repo_owner
-        else:
-            display_name = f"{repo.repo_owner}/{repo.repo_name}"
-        title = f"New Release: {display_name}"
-    
-        # Get release notes
-        release_body = release_info.get('body', '').strip()
-    
-        # Sanitize and limit release notes
-        if release_body:
-            # Limit to 2000 characters for most services, 1800 for Discord
-            # (Discord needs room for metadata in the message)
-            max_chars = 2000
-            if len(release_body) > max_chars:
-                release_body = release_body[:max_chars] + "..."
-        
-            # Remove or replace control characters (except newlines, returns, tabs)
-            release_body = ''.join(char if ord(char) >= 32 or char in '\n\r\t' else '' for char in release_body)
-    
-        for endpoint in endpoints:
-            try:
-                # Resolve the actual URL (handles shared bot logic)
-                real_url = self._resolve_endpoint(endpoint.endpoint)
-            
-                if real_url:
-                    if not _web_url_is_safe(real_url):
-                        print(f"Skipping notification for {user.username}: blocked endpoint host ({endpoint.name})")
-                        continue
-                    # Build appropriate body based on endpoint type
-                    if real_url.startswith('tgram://'):
-                        # Telegram with HTML formatting
-                        body = self._build_telegram_body(repo, release_info, release_body)
-                        self._send_apprise_notification(real_url, title, body, body_format='html')
-                    elif 'discord' in real_url.lower():
-                        # Discord with markdown (triple backticks)
-                        # Use 1800 chars for Discord to leave room for metadata
-                        discord_body = release_body[:1800] + '...' if len(release_body) > 1800 else release_body
-                        body = self._build_discord_body(repo, release_info, discord_body)
-                        self._send_apprise_notification(real_url, title, body, body_format='markdown')
-                    else:
-                        # Other services with text formatting
-                        body = self._build_text_body(repo, release_info, release_body)
-                        self._send_apprise_notification(real_url, title, body, body_format='text')
-                
-                    print(f"Notification sent to {user.username} via {endpoint.name}")
-                else:
-                    print(f"Skipping notification for {user.username}: Endpoint resolution failed ({endpoint.name})")
-                
-            except Exception as e:
-                print(f"Error sending notification to {endpoint.name}: {e}")
+    def _display_name(self, repo):
+        return repo.repo_owner if repo.platform == 'gitlab' else f"{repo.repo_owner}/{repo.repo_name}"
+
+    def _clean_release_body(self, value):
+        body = (value or '').strip()
+        # Telegram/Discord/text all dislike control characters other than whitespace.
+        return ''.join(char for char in body if ord(char) >= 32 or char in '\n\r\t')
+
+    def _format_delivery(self, repo, release_info, endpoint):
+        """Build (title, body, body_format) once; the outbox retries this payload."""
+        real_url = self._resolve_endpoint(endpoint.endpoint)
+        if not real_url:
+            return None
+        if not _web_url_is_safe(real_url):
+            return None
+        release_body = self._clean_release_body(release_info.get('body'))
+        title = f"New Release: {self._display_name(repo)}"
+        if real_url.startswith('tgram://'):
+            return title, self._build_telegram_body(repo, release_info, release_body[:3000]), 'html'
+        if 'discord' in real_url.lower():
+            clipped = release_body[:1800] + ('…' if len(release_body) > 1800 else '')
+            return title, self._build_discord_body(repo, release_info, clipped), 'markdown'
+        return title, self._build_text_body(repo, release_info, release_body[:3500]), 'text'
+
+    def _queue_notifications(self, repo, release_info):
+        """Create idempotent outbox rows for every endpoint routed to this repo."""
+        queued = 0
+        tag_hash = hashlib.sha256(str(release_info.get('tag_name') or '').encode('utf-8')).hexdigest()[:32]
+        for endpoint in _endpoints_for_repository(repo):
+            dedupe_key = f'{repo.id}:{endpoint.id}:{tag_hash}'
+            if NotificationDelivery.query.filter_by(dedupe_key=dedupe_key).first():
+                continue
+            formatted = self._format_delivery(repo, release_info, endpoint)
+            if formatted is None:
+                print(f"Skipping notification to {endpoint.name}: endpoint could not be resolved or is blocked")
+                continue
+            title, body, body_format = formatted
+            db.session.add(NotificationDelivery(
+                user_id=repo.user_id,
+                repo_id=repo.id,
+                endpoint_id=endpoint.id,
+                dedupe_key=dedupe_key,
+                repo_name=self._display_name(repo),
+                endpoint_name=endpoint.name,
+                release_tag=release_info.get('tag_name'),
+                release_url=release_info.get('html_url') or repo.latest_release_url,
+                title=title,
+                body=body,
+                body_format=body_format,
+                status='pending',
+                attempts=0,
+                next_attempt_at=_utcnow_naive(),
+            ))
+            queued += 1
+        return queued
+
 
     def _build_telegram_body(self, repo, release_info, release_body):
         """Build notification body with Telegram HTML formatting"""
@@ -1156,26 +1158,138 @@ class MonitoringService:
         return '\n'.join(body_parts)
 
     def _send_apprise_notification(self, endpoint, title, body, body_format='text'):
-        """Send notification via Apprise with specified body format"""
+        """Send one notification. Returns (ok, error) so callers can record the truth."""
         try:
             import apprise
             apobj = apprise.Apprise()
-            apobj.add(endpoint)
-        
-            # Set body format based on endpoint type
+            if not apobj.add(endpoint):
+                return False, 'Apprise rejected the endpoint URL'
             if body_format == 'html':
-                apobj.notify(title=title, body=body, body_format=apprise.NotifyFormat.HTML)
+                sent = apobj.notify(title=title, body=body, body_format=apprise.NotifyFormat.HTML)
             elif body_format == 'markdown':
-                apobj.notify(title=title, body=body, body_format=apprise.NotifyFormat.MARKDOWN)
+                sent = apobj.notify(title=title, body=body, body_format=apprise.NotifyFormat.MARKDOWN)
             else:
-                apobj.notify(title=title, body=body, body_format=apprise.NotifyFormat.TEXT)
+                sent = apobj.notify(title=title, body=body, body_format=apprise.NotifyFormat.TEXT)
+            return (True, None) if sent else (False, 'Apprise reported a delivery failure')
         except ImportError:
-            # Fallback if apprise not installed
-            print(f"Apprise not installed. Would send: {title} - {body}")
-        except Exception as e:
-            raise Exception(f"Failed to send notification: {str(e)}")
+            return False, 'Apprise library is not installed on the server'
+        except Exception as exc:
+            return False, str(exc)
 
 monitor_service = MonitoringService()
+
+
+class DeliveryWorker:
+    """Durable notification outbox. At-least-once delivery with backoff."""
+
+    MAX_ATTEMPTS = 8
+    BACKOFF_SECONDS = (60, 300, 900, 3600, 21600, 86400)
+
+    def __init__(self):
+        self._wake = threading.Event()
+        self._started = False
+        self._thread = None
+        self._lock = threading.Lock()
+
+    def start(self):
+        with self._lock:
+            if self._started:
+                return
+            self._started = True
+            self._thread = threading.Thread(target=self._loop, daemon=True, name='hubrise-outbox')
+            self._thread.start()
+
+    def stop(self):
+        with self._lock:
+            self._started = False
+            self._wake.set()
+
+    def wake(self):
+        self._wake.set()
+
+    def _loop(self):
+        while self._started:
+            try:
+                self.process_once()
+            except Exception as exc:
+                print(f"Delivery worker error: {exc}")
+            self._wake.wait(timeout=5)
+            self._wake.clear()
+
+    def _next_attempt(self, attempts):
+        delay = self.BACKOFF_SECONDS[min(max(attempts - 1, 0), len(self.BACKOFF_SECONDS) - 1)]
+        return _utcnow_naive() + timedelta(seconds=delay)
+
+    def _safe_error(self, message, real_url):
+        text = (message or 'delivery failed')[:500]
+        if real_url:
+            text = text.replace(real_url, mask_endpoint(real_url))
+        return text
+
+    def process_once(self, limit=20):
+        sent = failed = retried = 0
+        with app.app_context():
+            now = _utcnow_naive()
+            rows = NotificationDelivery.query.filter(
+                NotificationDelivery.status == 'pending',
+                NotificationDelivery.next_attempt_at <= now,
+            ).order_by(NotificationDelivery.next_attempt_at).limit(limit).all()
+
+            for delivery in rows:
+                real_url = None
+                endpoint = db.session.get(AppriseEndpoint, delivery.endpoint_id) if delivery.endpoint_id else None
+                if not endpoint:
+                    delivery.status = 'failed'
+                    delivery.last_error = 'The notification endpoint was deleted.'
+                    delivery.next_attempt_at = None
+                    failed += 1
+                    db.session.commit()
+                    continue
+
+                try:
+                    real_url = monitor_service._resolve_endpoint(endpoint.endpoint)
+                    if not real_url:
+                        raise ValueError('The endpoint could not be resolved or decrypted.')
+                    if not _web_url_is_safe(real_url):
+                        raise ValueError('The endpoint host is blocked by the SSRF policy.')
+                    ok, error = monitor_service._send_apprise_notification(
+                        real_url, delivery.title, delivery.body, delivery.body_format or 'text'
+                    )
+                    delivery.attempts = (delivery.attempts or 0) + 1
+                    if ok:
+                        delivery.status = 'sent'
+                        delivery.sent_at = _utcnow_naive()
+                        delivery.next_attempt_at = None
+                        delivery.last_error = None
+                        sent += 1
+                    else:
+                        delivery.last_error = self._safe_error(error, real_url)
+                        if delivery.attempts >= self.MAX_ATTEMPTS:
+                            delivery.status = 'failed'
+                            delivery.next_attempt_at = None
+                            failed += 1
+                        else:
+                            delivery.next_attempt_at = self._next_attempt(delivery.attempts)
+                            retried += 1
+                    db.session.commit()
+                except Exception as exc:
+                    db.session.rollback()
+                    delivery = db.session.get(NotificationDelivery, delivery.id)
+                    if delivery:
+                        delivery.attempts = (delivery.attempts or 0) + 1
+                        delivery.last_error = self._safe_error(str(exc), real_url)
+                        if delivery.attempts >= self.MAX_ATTEMPTS:
+                            delivery.status = 'failed'
+                            delivery.next_attempt_at = None
+                            failed += 1
+                        else:
+                            delivery.next_attempt_at = self._next_attempt(delivery.attempts)
+                            retried += 1
+                        db.session.commit()
+        return {'sent': sent, 'failed': failed, 'retried': retried}
+
+
+delivery_worker = DeliveryWorker()
 
 # Authentication helpers
 _LOGIN_WINDOW_SECONDS = 15 * 60
@@ -1561,6 +1675,55 @@ def repository_routing(repo_id):
     db.session.commit()
     return jsonify({'message': 'Routing updated', 'mode': mode, 'endpoint_ids': endpoint_ids})
 
+@app.route('/api/notifications/deliveries', methods=['GET'])
+@login_required
+def notification_deliveries():
+    try:
+        limit = min(max(int(request.args.get('limit', 50)), 1), 100)
+        offset = max(int(request.args.get('offset', 0)), 0)
+    except (TypeError, ValueError):
+        return jsonify({'error': 'limit and offset must be integers'}), 400
+    query = NotificationDelivery.query.filter_by(user_id=session['user_id'])
+    total = query.count()
+    rows = query.order_by(NotificationDelivery.created_at.desc()).offset(offset).limit(limit).all()
+    counts = dict(db.session.query(NotificationDelivery.status, db.func.count()).filter_by(
+        user_id=session['user_id']
+    ).group_by(NotificationDelivery.status).all())
+    return jsonify({
+        'total': total,
+        'counts': counts,
+        'deliveries': [{
+            'id': d.id,
+            'repo_name': d.repo_name,
+            'endpoint_name': d.endpoint_name,
+            'release_tag': d.release_tag,
+            'release_url': d.release_url,
+            'status': d.status,
+            'attempts': d.attempts,
+            'last_error': d.last_error,
+            'created_at': d.created_at.isoformat() if d.created_at else None,
+            'sent_at': d.sent_at.isoformat() if d.sent_at else None,
+        } for d in rows],
+    })
+
+
+@app.route('/api/notifications/deliveries/<int:delivery_id>/retry', methods=['POST'])
+@login_required
+def retry_notification_delivery(delivery_id):
+    delivery = NotificationDelivery.query.filter_by(id=delivery_id, user_id=session['user_id']).first()
+    if not delivery:
+        return jsonify({'error': 'Delivery not found'}), 404
+    if delivery.status != 'failed':
+        return jsonify({'error': 'Only failed deliveries can be retried'}), 400
+    delivery.status = 'pending'
+    delivery.attempts = 0
+    delivery.last_error = None
+    delivery.next_attempt_at = _utcnow_naive()
+    db.session.commit()
+    delivery_worker.wake()
+    return jsonify({'message': 'Delivery queued for retry'})
+
+
 @app.route('/api/apprise-endpoints', methods=['GET', 'POST'])
 @login_required
 def apprise_endpoints():
@@ -1624,21 +1787,18 @@ def test_apprise_endpoint(endpoint_id):
         if not _web_url_is_safe(real_url):
             return jsonify({'error': 'That endpoint is not allowed. Resolve it to a public host or enable ALLOW_PRIVATE_ENDPOINTS.'}), 400
 
-        import apprise
-        apobj = apprise.Apprise()
-        apobj.add(real_url)
-        success = apobj.notify(
-            title="Test Notification - Hubrise Release Monitor",
-            body="This is a test notification. If you received this, your Apprise endpoint is configured correctly!"
+        ok, error = monitor_service._send_apprise_notification(
+            real_url,
+            "Test Notification - Hubrise",
+            "This is a test notification. If you received this, your Apprise endpoint is configured correctly!",
+            body_format='text',
         )
-        if success:
+        if ok:
             return jsonify({'message': 'Test notification sent successfully!'})
-        else:
-            return jsonify({'error': 'Failed to send test notification. Check your endpoint configuration.'}), 400
-    except ImportError:
-        return jsonify({'error': 'Apprise library not installed on server'}), 500
+        safe_error = (error or 'delivery failed').replace(real_url, mask_endpoint(real_url))[:500]
+        return jsonify({'error': f'Failed to send test notification: {safe_error}'}), 400
     except Exception as e:
-        return jsonify({'error': f'Error sending notification: {str(e)}'}), 400
+        return jsonify({'error': f'Error sending notification: {str(e)[:500]}'}), 400
 
 @app.route('/api/admin/config', methods=['GET', 'POST'])
 @admin_required
@@ -2171,6 +2331,7 @@ def bootstrap():
         return
     init_database()
     monitor_service.start()
+    delivery_worker.start()
     app._hubrise_bootstrapped = True
     print("Starting Hubrise Release Monitor...")
 

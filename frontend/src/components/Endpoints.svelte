@@ -2,10 +2,15 @@
   import { onMount } from 'svelte';
   import { session, toast, ask } from '../lib/store.svelte.js';
   import { api } from '../lib/api.js';
+  import { fullDate } from '../lib/time.js';
   import Icon from './Icon.svelte';
 
   let endpoints = $state([]);
+  let deliveries = $state([]);
+  let deliveryTotal = $state(0);
+  let deliveryCounts = $state({});
   let loading = $state(true);
+  let deliveryLoading = $state(true);
   let kind = $state('custom');          // custom | telegram
   let name = $state('');
   let url = $state('');
@@ -20,7 +25,21 @@
     catch (e) { toast(e.message, 'error'); }
     finally { loading = false; }
   }
-  onMount(load);
+  async function loadDeliveries() {
+    try {
+      const data = await api.get('/api/notifications/deliveries?limit=25');
+      deliveries = data.deliveries;
+      deliveryTotal = data.total;
+      deliveryCounts = data.counts || {};
+    } catch { /* the page still works without the outbox view */ }
+    finally { deliveryLoading = false; }
+  }
+  onMount(() => {
+    load();
+    loadDeliveries();
+    const timer = setInterval(loadDeliveries, 15000);
+    return () => clearInterval(timer);
+  });
 
   const describe = (e) => e.endpoint.startsWith('telegram-shared://')
     ? { kind: 'Telegram', detail: `Chat ID ${e.endpoint.split('telegram-shared://')[1]}` }
@@ -59,6 +78,16 @@
     try { await api.del(`/api/apprise-endpoints/${ep.id}`); endpoints = endpoints.filter((x) => x.id !== ep.id); toast('Endpoint removed.', 'success'); }
     catch (e) { toast(e.message, 'error'); }
   }
+
+  async function retry(d) {
+    try {
+      await api.post(`/api/notifications/deliveries/${d.id}/retry`);
+      toast('Delivery queued for retry.', 'success');
+      await loadDeliveries();
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
+  const statusLabel = (s) => ({ sent: 'Delivered', pending: 'Queued', failed: 'Failed' }[s] || s);
 </script>
 
 <section>
@@ -117,6 +146,31 @@
       {/each}
     </ul>
   {/if}
+
+  <div class="secrow">
+    <h2 class="sec">Recent deliveries</h2>
+    {#if deliveryTotal}<span class="muted small">{deliveryCounts.sent || 0} delivered · {deliveryCounts.pending || 0} queued · {deliveryCounts.failed || 0} failed</span>{/if}
+  </div>
+  {#if deliveryLoading}
+    <p class="muted small">Loading deliveries…</p>
+  {:else if !deliveries.length}
+    <div class="empty small"><p>Nothing has been delivered yet. New releases will appear here with retry status.</p></div>
+  {:else}
+    <ul class="dlist">
+      {#each deliveries as d (d.id)}
+        <li>
+          <div class="dinfo">
+            <div class="dtop"><strong>{d.repo_name}</strong>{#if d.release_tag}<span class="tag">{d.release_tag}</span>{/if}<span class="dstatus {d.status}">{statusLabel(d.status)}</span></div>
+            <div class="det">{d.endpoint_name || 'Deleted endpoint'}{#if d.attempts} · {d.attempts} attempt{d.attempts === 1 ? '' : 's'}{/if} · {fullDate(d.sent_at || d.created_at, false)}</div>
+            {#if d.last_error}<div class="derr" title={d.last_error}>{d.last_error}</div>{/if}
+          </div>
+          {#if d.status === 'failed'}
+            <button class="btn sm" onclick={() => retry(d)}>Retry</button>
+          {/if}
+        </li>
+      {/each}
+    </ul>
+  {/if}
 </section>
 
 <style>
@@ -129,6 +183,18 @@
   .seg button { height: 28px; padding: 0 12px; border: 0; border-radius: 5px; background: none; color: var(--text-2); font-size: 13px; font-weight: 500; cursor: pointer; }
   .seg button.on { background: var(--surface); color: var(--text); box-shadow: 0 0 0 1px var(--line-strong); }
   .sec { font-size: 15px; font-weight: 600; margin: 36px 0 10px; }
+  .secrow { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .secrow .sec { margin-bottom: 8px; }
+  .small { font-size: 12.5px; }
+  .dlist { margin: 0; padding: 0; border-top: 1px solid var(--line); }
+  .dlist li { align-items: flex-start; }
+  .dinfo { min-width: 0; flex: 1; }
+  .dtop { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .dtop strong { font-size: 13.5px; overflow-wrap: anywhere; }
+  .dstatus { font-size: 11px; font-weight: 600; letter-spacing: .02em; text-transform: uppercase; border: 1px solid var(--line-strong); border-radius: 999px; padding: 1px 7px; color: var(--text-2); }
+  .dstatus.sent { border-color: var(--text); color: var(--text); }
+  .dstatus.failed { border-style: dashed; }
+  .derr { color: var(--text-3); font-size: 12px; margin-top: 4px; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
   .list { margin: 0; padding: 0; border-top: 1px solid var(--line); }
   li { list-style: none; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 4px; border-bottom: 1px solid var(--line); }
   .info { min-width: 0; }
