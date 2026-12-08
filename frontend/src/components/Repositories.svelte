@@ -5,9 +5,11 @@
   import { PLATFORMS, platformLabel, repoName } from '../lib/platforms.js';
   import Icon from './Icon.svelte';
   import RepoRow from './RepoRow.svelte';
+  import RoutingDialog from './RoutingDialog.svelte';
 
   let repos = $state([]);
   let loading = $state(true);
+  let routingRepo = $state(null);
 
   // add form
   let url = $state('');
@@ -67,6 +69,10 @@
   });
 
   function patch(id, v) { const r = repos.find((x) => x.id === id); if (r) r.notify_pre_releases = v; }
+  function patchRouting(id, mode, ids) {
+    const r = repos.find((x) => x.id === id);
+    if (r) { r.notify_mode = mode; r.routing_count = mode === 'selected' ? ids.length : null; }
+  }
 </script>
 
 <section>
@@ -124,8 +130,16 @@
       <span>Repository</span><span>Latest version</span><span>Checked</span><span></span>
     </div>
     <ul class="list">
-      {#each shown as r (r.id)}<RepoRow repo={r} ondelete={remove} onchange={patch} />{/each}
+      {#each shown as r (r.id)}<RepoRow repo={r} ondelete={remove} onchange={patch} onroute={(repo) => (routingRepo = repo)} />{/each}
     </ul>
+  {/if}
+
+  {#if routingRepo}
+    <RoutingDialog
+      repo={routingRepo}
+      onclose={() => (routingRepo = null)}
+      onsaved={(mode, ids) => patchRouting(routingRepo.id, mode, ids)}
+    />
   {/if}
 </section>
 

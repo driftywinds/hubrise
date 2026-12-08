@@ -876,6 +876,17 @@ def get_api_handler(platform):
 
 
 # Monitoring Thread
+def _endpoints_for_repository(repo):
+    """Resolve the user's endpoints that should receive this repository's releases."""
+    if repo.notify_mode == 'none':
+        return []
+    endpoints = AppriseEndpoint.query.filter_by(user_id=repo.user_id).all()
+    if repo.notify_mode == 'selected':
+        selected = {endpoint.id for endpoint in repo.endpoints}
+        return [endpoint for endpoint in endpoints if endpoint.id in selected]
+    return endpoints
+
+
 class MonitoringService:
     def __init__(self):
         self.running = False
@@ -1034,7 +1045,7 @@ class MonitoringService:
         user = db.session.get(User, repo.user_id)
         if not user:
             return
-        endpoints = AppriseEndpoint.query.filter_by(user_id=user.id).all()
+        endpoints = _endpoints_for_repository(repo)
     
         # Build display name based on platform
         if repo.platform == 'gitlab':
@@ -1366,8 +1377,12 @@ def repositories():
             'latest_release_url': r.latest_release_url,
             'has_notes': bool(r.latest_release_body),
             'notify_pre_releases': r.notify_pre_releases,
+            'notify_mode': r.notify_mode or 'all',
+            'routing_count': len(r.endpoints) if (r.notify_mode or 'all') == 'selected' else None,
             'last_checked': r.last_checked.isoformat() if r.last_checked else None,
-            'added_at': r.added_at.isoformat()
+            'last_check_ok': r.last_check_ok,
+            'last_error': r.last_error,
+            'added_at': r.added_at.isoformat() if r.added_at else None
         } for r in repos])
     
     elif request.method == 'POST':
@@ -1502,6 +1517,49 @@ def repository_detail(repo_id):
     db.session.delete(repo)
     db.session.commit()
     return jsonify({'message': 'Repository deleted'})
+
+
+@app.route('/api/repositories/<int:repo_id>/routing', methods=['GET', 'PUT'])
+@login_required
+def repository_routing(repo_id):
+    repo = Repository.query.filter_by(id=repo_id, user_id=session['user_id']).first()
+    if not repo:
+        return jsonify({'error': 'Repository not found'}), 404
+
+    if request.method == 'GET':
+        available = AppriseEndpoint.query.filter_by(user_id=session['user_id']).order_by(AppriseEndpoint.id).all()
+        return jsonify({
+            'mode': repo.notify_mode or 'all',
+            'endpoint_ids': [endpoint.id for endpoint in repo.endpoints],
+            'available_endpoints': [{
+                'id': endpoint.id,
+                'name': endpoint.name,
+                'endpoint_masked': _safe_mask_endpoint(endpoint.endpoint),
+            } for endpoint in available],
+        })
+
+    data = _json_dict()
+    if data is None:
+        return jsonify({'error': 'Invalid JSON body'}), 400
+    mode = data.get('mode')
+    if mode not in ('all', 'selected', 'none'):
+        return jsonify({'error': "mode must be 'all', 'selected', or 'none'"}), 400
+    endpoint_ids = data.get('endpoint_ids', [])
+    if not isinstance(endpoint_ids, list) or any(not isinstance(value, int) for value in endpoint_ids):
+        return jsonify({'error': 'endpoint_ids must be a list of integers'}), 400
+    endpoint_ids = list(dict.fromkeys(endpoint_ids))
+    if len(endpoint_ids) > 100:
+        return jsonify({'error': 'Too many endpoints selected'}), 400
+
+    owned = AppriseEndpoint.query.filter_by(user_id=session['user_id']).filter(
+        AppriseEndpoint.id.in_(endpoint_ids) if endpoint_ids else False
+    ).all()
+    if len(owned) != len(endpoint_ids):
+        return jsonify({'error': 'One or more endpoints do not belong to you'}), 400
+    repo.notify_mode = mode
+    repo.endpoints = owned
+    db.session.commit()
+    return jsonify({'message': 'Routing updated', 'mode': mode, 'endpoint_ids': endpoint_ids})
 
 @app.route('/api/apprise-endpoints', methods=['GET', 'POST'])
 @login_required
