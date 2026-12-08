@@ -2048,6 +2048,7 @@ def repository_routing(repo_id):
         return jsonify({
             'mode': repo.notify_mode or 'all',
             'endpoint_ids': [endpoint.id for endpoint in repo.endpoints],
+            'check_interval_minutes': repo.check_interval_minutes,
             'available_endpoints': [{
                 'id': endpoint.id,
                 'name': endpoint.name,
@@ -2061,6 +2062,10 @@ def repository_routing(repo_id):
     mode = data.get('mode')
     if mode not in ('all', 'selected', 'none'):
         return jsonify({'error': "mode must be 'all', 'selected', or 'none'"}), 400
+    interval = data.get('check_interval_minutes')
+    if interval is not None:
+        if not isinstance(interval, int) or isinstance(interval, bool) or interval < 1 or interval > 10080:
+            return jsonify({'error': 'check_interval_minutes must be null or 1–10080'}), 400
     endpoint_ids = data.get('endpoint_ids', [])
     if not isinstance(endpoint_ids, list) or any(not isinstance(value, int) for value in endpoint_ids):
         return jsonify({'error': 'endpoint_ids must be a list of integers'}), 400
@@ -2077,6 +2082,7 @@ def repository_routing(repo_id):
         return jsonify({'error': 'One or more endpoints do not belong to you'}), 400
     repo.notify_mode = mode
     repo.endpoints = owned
+    repo.check_interval_minutes = interval
     db.session.commit()
     return jsonify({'message': 'Routing updated', 'mode': mode, 'endpoint_ids': endpoint_ids})
 
@@ -2354,6 +2360,21 @@ def admin_tokens():
             db.session.delete(token)
             db.session.commit()
         return jsonify({'message': 'Token deleted'})
+
+@app.route('/api/admin/metrics', methods=['GET'])
+@admin_required
+def admin_metrics():
+    return jsonify({
+        'version': APP_VERSION,
+        'scheduler_running': bool(monitor_service.running),
+        'users': User.query.count(),
+        'repositories': Repository.query.count(),
+        'endpoints': AppriseEndpoint.query.count(),
+        'deliveries': dict(db.session.query(NotificationDelivery.status, db.func.count()).group_by(NotificationDelivery.status).all()),
+        'last_poll': (PollRun.query.order_by(PollRun.started_at.desc()).first().status
+                      if PollRun.query.first() else None),
+    })
+
 
 @app.route('/api/admin/poll-status', methods=['GET'])
 @admin_required

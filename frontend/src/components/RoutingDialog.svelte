@@ -9,6 +9,7 @@
   let saving = $state(false);
   let mode = $state('all');
   let selected = $state([]);
+  let interval = $state('');
   let available = $state([]);
   let error = $state('');
   let box = $state();
@@ -22,6 +23,7 @@
         const data = await api.get(`/api/repositories/${repo.id}/routing`);
         mode = data.mode || 'all';
         selected = data.endpoint_ids || [];
+        interval = data.check_interval_minutes ?? '';
         available = data.available_endpoints || [];
       } catch (e) {
         error = e.message;
@@ -45,12 +47,17 @@
       error = 'Choose at least one endpoint, or use “No notifications”.';
       return;
     }
+    const intervalValue = interval === '' ? null : Number(interval);
+    if (intervalValue !== null && (!Number.isFinite(intervalValue) || intervalValue < 1 || intervalValue > 10080)) {
+      error = 'Check interval must be between 1 and 10080 minutes.';
+      return;
+    }
     saving = true;
     error = '';
     try {
-      await api.put(`/api/repositories/${repo.id}/routing`, { mode, endpoint_ids: selected });
+      await api.put(`/api/repositories/${repo.id}/routing`, { mode, endpoint_ids: selected, check_interval_minutes: intervalValue });
       toast('Notification routing saved.', 'success');
-      onsaved?.(mode, selected);
+      onsaved?.(mode, selected, intervalValue);
       onclose?.();
     } catch (e) {
       error = e.message;
@@ -120,6 +127,12 @@
           <p class="empty">No endpoints yet. Add one on the Notifications page first.</p>
         {/if}
       {/if}
+
+      <div class="field interval">
+        <label for="ri">Check interval <span class="muted">(optional, minutes)</span></label>
+        <input id="ri" class="input" type="number" min="1" max="10080" bind:value={interval} placeholder="Use the global interval" />
+        <span class="hint">Leave blank to follow the instance polling interval.</span>
+      </div>
     {/if}
 
     <div class="actions">
@@ -149,6 +162,7 @@
   .nm { font-size: 13.5px; font-weight: 500; overflow-wrap: anywhere; }
   .det { color: var(--text-3); font-size: 11.5px; overflow-wrap: anywhere; }
   .empty { color: var(--text-3); font-size: 13px; padding: 10px 0; }
+  .interval { padding-top: 2px; }
   .err { display: flex; gap: 7px; align-items: center; padding: 9px 11px; border: 1.5px solid var(--text); border-radius: var(--radius-sm); font-size: 13px; }
   .muted { color: var(--text-3); font-size: 13px; }
   .actions { display: flex; justify-content: flex-end; gap: 8px; padding-top: 2px; }
