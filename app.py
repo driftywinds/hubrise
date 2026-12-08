@@ -1893,6 +1893,8 @@ def repositories():
         if data is None:
             return jsonify({'error': 'Invalid JSON body'}), 400
         repo_url = str(data.get('repo_url', '')).strip()
+        if len(repo_url) > 2000:
+            return jsonify({'error': 'Repository URL is too long'}), 400
         requested_platform = data.get('platform')
         requested_platform = str(requested_platform).strip().lower() if requested_platform else None
 
@@ -2155,6 +2157,10 @@ def apprise_endpoints():
         
         if not endpoint:
             return jsonify({'error': 'Endpoint required'}), 400
+        if len(endpoint) > 2000:
+            return jsonify({'error': 'Endpoint is too long'}), 400
+        if len(name) > 100:
+            return jsonify({'error': 'Name must be 100 characters or fewer'}), 400
         if not _web_url_is_safe(endpoint):
             return jsonify({'error': 'That endpoint is not allowed. Resolve it to a public host or enable ALLOW_PRIVATE_ENDPOINTS.'}), 400
         
@@ -2420,13 +2426,19 @@ def debug_repo(repo_id):
             encoded_path = urllib.parse.quote(repo.repo_owner, safe='')
             api_url = f'{base_url}/api/v4/projects/{encoded_path}/releases?per_page=20'
 
+            token = gitlab_api.get_token(repo.instance_url)
             result['api_test'] = {
                 'request_url': api_url,
-                'has_token': bool(gitlab_api.get_token(repo.instance_url)),
+                'has_token': bool(token),
             }
 
             try:
-                resp = requests.get(api_url, timeout=30, allow_redirects=False)
+                resp = requests.get(
+                    api_url,
+                    headers={'PRIVATE-TOKEN': token} if token else {},
+                    timeout=30,
+                    allow_redirects=False,
+                )
                 result['api_test']['http_status'] = resp.status_code
                 result['api_test']['headers_received'] = dict(resp.headers)
 
