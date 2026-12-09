@@ -36,7 +36,7 @@ UI_DIR = next(
      if os.path.isfile(os.path.join(d, 'index.html'))),
     None,
 )
-APP_VERSION = os.getenv('HUBRISE_VERSION', '2.1.0')
+APP_VERSION = os.getenv('HUBRISE_VERSION', '2.1.1')
 
 # static_url_path='' serves /assets/* and /favicon.svg straight from the build output.
 app = Flask(__name__, static_folder=UI_DIR, static_url_path='')
@@ -349,6 +349,20 @@ def _web_url_is_safe(url):
     if host and ('.' in host or ':' in host or host.lower() == 'localhost'):
         return _host_is_safe(host)
     return True
+
+
+# Telegram rejects messages longer than this; Apprise prepends the title too.
+_TELEGRAM_BODY_LIMIT = 4096
+_TELEGRAM_TITLE_RESERVE = 120
+
+
+def _telegram_escape(text):
+    """Escape only what Telegram's HTML parser needs (&, <, >).
+
+    ``html.escape(quote=True)`` emits numeric entities such as ``&#x27;`` for
+    apostrophes, which Telegram does not understand; quotes need no escaping.
+    """
+    return (str(text).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;'))
 
 # Database Models
 class User(db.Model):
@@ -1375,7 +1389,7 @@ class MonitoringService:
         release_body = self._clean_release_body(release_info.get('body'))
         title = f"New Release: {self._display_name(repo)}"
         if real_url.startswith('tgram://'):
-            return title, self._build_telegram_body(repo, release_info, release_body[:3000]), 'html'
+            return title, self._build_telegram_body(repo, release_info, release_body), 'html'
         if 'discord' in real_url.lower():
             clipped = release_body[:1800] + ('…' if len(release_body) > 1800 else '')
             return title, self._build_discord_body(repo, release_info, clipped), 'markdown'
@@ -1415,23 +1429,33 @@ class MonitoringService:
 
 
     def _build_telegram_body(self, repo, release_info, release_body):
-        """Build notification body with Telegram HTML formatting"""
-        import html
-    
-        body_parts = [f"Version {html.escape(release_info['tag_name'])} has been released!"]
-    
-        if release_info.get('name'):
-            body_parts.append(f"Release Name: {html.escape(release_info['name'])}")
-    
-        if release_body:
-            body_parts.append("\nRelease Notes:")
-            # Escape HTML entities and wrap in <pre> for monospace
-            escaped_body = html.escape(release_body)
-            body_parts.append(f"<pre>{escaped_body}</pre>")
-    
-        body_parts.append(f"\nView Release: {html.escape(release_info['html_url'])}")
-    
-        return '\n'.join(body_parts)
+        """Build a Telegram HTML body with the notes in a `<pre>` code block.
+
+        Telegram's message limit is 4096 characters, and Apprise adds the title to
+        the body, so the code block is trimmed to fit instead of being cut into
+        unbalanced tags by Apprise's splitter.
+        """
+        head = f"Version {_telegram_escape(release_info.get('tag_name') or '')} has been released!"
+        name = release_info.get('name')
+        if name:
+            head += f"\nRelease Name: {_telegram_escape(name)}"
+        tail = f"\nView Release: {_telegram_escape(release_info.get('html_url') or '')}"
+
+        if not release_body:
+            return f"{head}{tail}"
+
+        escaped = _telegram_escape(release_body)
+        marker = '\n… (truncated)'
+        reserve = _TELEGRAM_TITLE_RESERVE + len(head) + len(tail) + len('\n\nRelease Notes:\n<pre></pre>')
+        budget = _TELEGRAM_BODY_LIMIT - reserve - len(marker)
+        if budget <= 0:
+            escaped = '…'
+        elif len(escaped) > budget:
+            cut = escaped[:budget].rstrip()
+            # Never leave a half-written entity such as "&am" at the cut point.
+            cut = re.sub(r'&[a-zA-Z#0-9]*$', '', cut).rstrip()
+            escaped = cut + marker
+        return f"{head}\n\nRelease Notes:\n<pre>{escaped}</pre>{tail}"
 
     def _build_discord_body(self, repo, release_info, release_body):
         """Build notification body with Discord markdown formatting"""

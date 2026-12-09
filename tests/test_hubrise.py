@@ -1,3 +1,5 @@
+import re
+
 import pytest
 
 import app as hubrise
@@ -234,3 +236,122 @@ def test_platform_helpers_reject_unsafe_inputs():
     assert hubrise._web_url_is_safe('http://127.0.0.1/hook') is False
     assert hubrise._web_url_is_safe('dbus://session') is False
     assert hubrise._web_url_is_safe('discord://123/token') is True
+
+
+def test_telegram_body_is_a_trimmed_code_block():
+    with hubrise.app.app_context():
+        user = hubrise.User(username='u', password='x')
+        hubrise.db.session.add(user)
+        hubrise.db.session.commit()
+        repo = hubrise.Repository(
+            user_id=user.id, repo_url='https://github.com/driftywinds/odot',
+            repo_owner='driftywinds', repo_name='odot', platform='github',
+        )
+        hubrise.db.session.add(repo)
+        hubrise.db.session.commit()
+
+        body = hubrise.monitor_service._build_telegram_body(
+            repo,
+            {
+                'tag_name': 'v1.9.7',
+                'name': "Odot's v1.9.7",
+                'html_url': 'https://github.com/driftywinds/odot/releases/tag/v1.9.7',
+            },
+            "Allo's <tag> & more\n" + ('- long line of notes\n' * 400),
+        )
+
+    assert '<pre>' in body and '</pre>' in body
+    assert '&lt;tag&gt;' in body
+    assert '&amp; more' in body
+    # Telegram does not understand numeric entities such as &#x27; for apostrophes.
+    assert '&#' not in body
+    assert "Allo's" in body
+    assert len(body) <= hubrise._TELEGRAM_BODY_LIMIT
+    # A truncated block must not end with half an entity.
+    block = body.split('<pre>')[1].split('</pre>')[0]
+    assert not re.search(r'&[a-zA-Z#0-9]*$', block)
+
+
+def test_telegram_delivery_payload_keeps_the_code_block(monkeypatch):
+    import json
+
+    import apprise.plugins.telegram as telegram
+
+    captured = []
+
+    class _Response:
+        status_code = 200
+        content = b'{"ok": true}'
+
+    def fake_post(*args, **kwargs):
+        payload = kwargs.get('json') or kwargs.get('data')
+        captured.append(payload if isinstance(payload, dict) else json.loads(payload))
+        return _Response()
+
+    monkeypatch.setattr(telegram.requests, 'post', fake_post)
+
+    with hubrise.app.app_context():
+        user = hubrise.User(username='u', password='x')
+        hubrise.db.session.add(user)
+        hubrise.db.session.commit()
+        repo = hubrise.Repository(
+            user_id=user.id, repo_url='https://github.com/driftywinds/odot',
+            repo_owner='driftywinds', repo_name='odot', platform='github',
+        )
+        hubrise.db.session.add(repo)
+        hubrise.db.session.commit()
+        body = hubrise.monitor_service._build_telegram_body(
+            repo,
+            {
+                'tag_name': 'v1.9.7',
+                'name': 'Odot v1.9.7',
+                'html_url': 'https://github.com/driftywinds/odot/releases/tag/v1.9.7',
+            },
+            '# Notes\n\nA changelog with <angle> brackets.',
+        )
+
+    ok, error = hubrise.monitor_service._send_apprise_notification(
+        'tgram://123456:TESTTOKEN/987654321',
+        'New Release: driftywinds/odot',
+        body,
+        body_format='html',
+    )
+
+    assert ok, error
+    assert captured[0]['parse_mode'] == 'HTML'
+    # Apprise must hand Telegram a real <pre> block, not rewrite it to inline <code>.
+    assert '<pre>' in captured[0]['text']
+    assert '<code>' not in captured[0]['text']
+    assert '&lt;angle&gt;' in captured[0]['text']
+
+
+def test_telegram_queued_delivery_uses_html(client):
+    token, _ = register_and_login(client)
+    response = client.post(
+        '/api/apprise-endpoints',
+        json={'endpoint': 'telegram-shared://987654321', 'name': 'Telegram'},
+        headers=auth_headers(token),
+    )
+    assert response.status_code == 201, response.get_json()
+
+    with hubrise.app.app_context():
+        hubrise.app.config['TELEGRAM_BOT_TOKEN'] = '123456:TESTTOKEN'
+        user = hubrise.User.query.one()
+        repo = hubrise.Repository(
+            user_id=user.id, repo_url='https://github.com/driftywinds/odot',
+            repo_owner='driftywinds', repo_name='odot', platform='github',
+            initialized=True, notify_mode='all',
+        )
+        hubrise.db.session.add(repo)
+        hubrise.db.session.commit()
+        assert hubrise.monitor_service._queue_notifications(repo, {
+            'tag_name': 'v1.9.7',
+            'name': 'Odot v1.9.7',
+            'body': 'Notes',
+            'html_url': 'https://github.com/driftywinds/odot/releases/tag/v1.9.7',
+        }) == 1
+        hubrise.db.session.commit()
+        delivery = hubrise.NotificationDelivery.query.one()
+        assert delivery.body_format == 'html'
+        assert '<pre>' in delivery.body
+        hubrise.app.config['TELEGRAM_BOT_TOKEN'] = None
